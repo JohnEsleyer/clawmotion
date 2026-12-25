@@ -1,0 +1,19 @@
+# Build artifacts
+build/
+bin/
+*.o
+*.a
+*.so
+*.dylib
+*.exe
+a.out
+
+# Rendered output
+*.bmp
+*.ppm
+/out/
+
+# Editor / OS files
+*.swp
+*~
+.DS_Store

@@ -1,0 +1,23 @@
+import { bg, crimson } from "./palette.cm"
+import { TitleCard } from "./title.cm"
+
+output {
+  size: 1920x1080
+  fps: 60
+  format: mp4
+}
+
+// Root composition
+export comp Main() {
+  duration 6.0s
+  background: bg
+
+  track intro {
+    at 0.0s .. 3.0s -> TitleCard("ClawMotion", crimson)
+  }
+
+  track outro {
+    at 2.6s .. 6.0s -> TitleCard("Built in C.")
+      transition crossfade(0.4s)
+  }
+}

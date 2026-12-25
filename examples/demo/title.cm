@@ -1,0 +1,19 @@
+import { crimson, violet, ink, display } from "./palette.cm"
+
+export comp TitleCard(text: string, accent: color) {
+  duration 3.0s
+
+  layer headline = Text(text) {
+    font: display
+    size: 96px
+    color: ink
+    pos: (0, 0) -> ease_out(0.8s) (0, -12)
+    opacity: 0% -> cubic(0.6s) 100%
+  }
+
+  layer rule = Rect(240px, 4px) {
+    fill: linear(accent, violet)
+    pos: (0, 64)
+    scale_x: 0% -> ease_out(0.7s) 100%
+  }
+}

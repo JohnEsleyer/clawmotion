@@ -1,0 +1,8 @@
+// Shared tokens imported across scenes
+
+export const bg      = #030005
+export const crimson = #EF4444
+export const violet  = #A855F7
+export const ink     = #F5F5F7
+
+export const display = font("Inter", weight: 700)
