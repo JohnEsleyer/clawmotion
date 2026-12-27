@@ -65,7 +65,8 @@ typedef enum {
     CM_CUSTOM_CODE_VIEW,
     CM_CUSTOM_TIMELINE_VIEW,
     CM_CUSTOM_VIEWPORT,
-    CM_CUSTOM_SCRUB_BAR
+    CM_CUSTOM_SCRUB_BAR,
+    CM_CUSTOM_INLINE_INPUT
 } CMCustomKind;
 
 typedef struct {

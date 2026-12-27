@@ -17,3 +17,10 @@ a.out
 *.swp
 *~
 .DS_Store
+
+# Ignore all underscored files and folders
+_*
+_*/
+
+# Textify
+codebase.txt

@@ -2,7 +2,7 @@ import { bg, crimson } from "./palette.cm"
 import { TitleCard } from "./title.cm"
 
 output {
-  size: 1920x1080
+  size: 1080x1920
   fps: 60
   format: mp4
 }

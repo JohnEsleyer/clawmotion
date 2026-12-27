@@ -37,7 +37,7 @@ static CMFileNode *scan_dir(const char *path, const char *name, int depth,
     cm_strcopy(node->path, sizeof(node->path), path);
     node->is_dir      = true;
     node->depth       = depth;
-    node->is_expanded = (depth == 0) ? true : is_path_expanded(old_root, path);
+    node->is_expanded = (!old_root && depth == 0) ? true : is_path_expanded(old_root, path);
 
     DIR *dir = opendir(path);
     if (!dir) return node;
@@ -122,19 +122,59 @@ void cm_ftree_rebuild_flat(CMFileTree *ft) {
     if (ft->root) flatten_rec(ft, ft->root, false);
 }
 
+static CMFileNode *find_node_rec(CMFileNode *node, const char *path) {
+    if (!node || !path) return NULL;
+    if (strcmp(node->path, path) == 0) return node;
+    for (size_t i = 0; i < node->child_count; i++) {
+        CMFileNode *found = find_node_rec(node->children[i], path);
+        if (found) return found;
+    }
+    return NULL;
+}
+
+static bool expand_to_rec(CMFileNode *node, const char *target_dir) {
+    if (!node || !node->is_dir) return false;
+    if (strcmp(node->path, target_dir) == 0) {
+        node->is_expanded = true;
+        return true;
+    }
+    for (size_t i = 0; i < node->child_count; i++) {
+        if (node->children[i]->is_dir && expand_to_rec(node->children[i], target_dir)) {
+            node->is_expanded = true;
+            return true;
+        }
+    }
+    return false;
+}
+
 void cm_ftree_toggle_expand(CMFileTree *ft, CMFileNode *node) {
     if (!ft || !node || !node->is_dir) return;
-    if (node->depth == 0) {
-        node->is_expanded = true;
-    } else {
-        node->is_expanded = !node->is_expanded;
+    node->is_expanded = !node->is_expanded;
+    cm_ftree_rebuild_flat(ft);
+}
+
+void cm_ftree_set_expanded(CMFileTree *ft, const char *path, bool expanded) {
+    if (!ft || !ft->root || !path) return;
+    if (expanded) {
+        if (expand_to_rec(ft->root, path)) {
+            cm_ftree_rebuild_flat(ft);
+        }
+        return;
     }
+    CMFileNode *node = find_node_rec(ft->root, path);
+    if (!node || !node->is_dir || !node->is_expanded) return;
+    node->is_expanded = false;
     cm_ftree_rebuild_flat(ft);
 }
 
 CMFileNode *cm_ftree_get(const CMFileTree *ft, size_t idx) {
     if (!ft || idx >= ft->count) return NULL;
     return ft->items[idx];
+}
+
+CMFileNode *cm_ftree_find_by_path(const CMFileTree *ft, const char *path) {
+    if (!ft || !ft->root || !path) return NULL;
+    return find_node_rec(ft->root, path);
 }
 
 const char *cm_ftree_target_dir(const CMFileTree *ft, size_t selected_idx) {

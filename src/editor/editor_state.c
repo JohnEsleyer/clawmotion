@@ -1141,77 +1141,209 @@ void cm_ed_modal_cancel(CMEditorState *ed) {
     ed->modal_input[0] = '\0';
 }
 
-void cm_ed_modal_submit(CMEditorState *ed) {
+static bool trim_entry_name(const char *raw, char *out, size_t out_sz, bool allow_slashes) {
+    if (!raw || !out || out_sz == 0) return false;
+    while (*raw && isspace((unsigned char)*raw)) raw++;
+    size_t n = strlen(raw);
+    while (n > 0 && isspace((unsigned char)raw[n - 1])) n--;
+    if (n == 0 || n >= out_sz) return false;
+    memcpy(out, raw, n);
+    out[n] = '\0';
+    if (strcmp(out, ".") == 0 || strcmp(out, "..") == 0) return false;
+    if (strchr(out, '\\') != NULL) return false;
+    if (!allow_slashes) {
+        if (strchr(out, '/') != NULL) return false;
+    } else {
+        if (out[0] == '/') return false;
+        const char *p = out;
+        while (*p) {
+            while (*p == '/') p++;
+            if (p[0] == '.' && p[1] == '.' && (p[2] == '/' || p[2] == '\0')) return false;
+            while (*p && *p != '/') p++;
+        }
+    }
+    return true;
+}
+
+static void select_tree_path(CMEditorState *ed, const char *path) {
+    for (size_t i = 0; i < ed->tree.count; i++) {
+        if (strcmp(ed->tree.items[i]->path, path) == 0) {
+            ed->tree_sel = i;
+            break;
+        }
+    }
+}
+
+bool cm_ed_create_file(CMEditorState *ed, const char *dir, const char *name) {
+    if (!ed || !dir || !*dir) return false;
+    char clean[256];
+    if (!trim_entry_name(name, clean, sizeof(clean), true)) return false;
+
+    char base_dir[CM_MAX_PATH];
+    cm_strcopy(base_dir, sizeof(base_dir), dir);
     char target[CM_MAX_PATH];
+    cm_path_join(target, sizeof(target), base_dir, clean);
+
+    char parent[CM_MAX_PATH];
+    cm_path_dirname(parent, sizeof(parent), target);
+    if (!cm_mkdir_p(parent)) {
+        snprintf(ed->status_msg, sizeof(ed->status_msg), "Failed to create parent folder");
+        return false;
+    }
+    if (cm_file_exists(target) && cm_is_dir(target)) {
+        snprintf(ed->status_msg, sizeof(ed->status_msg), "A folder named '%.180s' already exists", clean);
+        return false;
+    }
+    if (!cm_file_exists(target)) {
+        const char *starter = cm_ends_with(target, ".cm")
+            ? "// New ClawMotion module\n"
+            : "";
+        if (!cm_write_file(target, starter, strlen(starter))) {
+            snprintf(ed->status_msg, sizeof(ed->status_msg), "Failed to create %.200s", clean);
+            return false;
+        }
+    }
+
+    cm_ftree_refresh(&ed->tree);
+    cm_ftree_set_expanded(&ed->tree, parent, true);
+    cm_ed_open_file(ed, target);
+    select_tree_path(ed, target);
+    snprintf(ed->status_msg, sizeof(ed->status_msg), "Created %.200s", clean);
+    return true;
+}
+
+bool cm_ed_create_folder(CMEditorState *ed, const char *dir, const char *name) {
+    if (!ed || !dir || !*dir) return false;
+    char clean[256];
+    if (!trim_entry_name(name, clean, sizeof(clean), true)) return false;
+
+    char base_dir[CM_MAX_PATH];
+    cm_strcopy(base_dir, sizeof(base_dir), dir);
+    char target[CM_MAX_PATH];
+    cm_path_join(target, sizeof(target), base_dir, clean);
+
+    if (cm_file_exists(target)) {
+        snprintf(ed->status_msg, sizeof(ed->status_msg), "Already exists: %.200s", clean);
+        return false;
+    }
+    if (!cm_mkdir_p(target)) {
+        snprintf(ed->status_msg, sizeof(ed->status_msg), "Failed to create folder");
+        return false;
+    }
+
+    cm_ftree_refresh(&ed->tree);
+    cm_ftree_set_expanded(&ed->tree, base_dir, true);
+    select_tree_path(ed, target);
+    snprintf(ed->status_msg, sizeof(ed->status_msg), "Created folder %.200s", clean);
+    return true;
+}
+
+bool cm_ed_rename_item(CMEditorState *ed, const char *old_path, const char *new_name) {
+    if (!ed || !old_path || !*old_path) return false;
+    char clean[256];
+    if (!trim_entry_name(new_name, clean, sizeof(clean), false)) return false;
+
+    char src[CM_MAX_PATH];
+    cm_strcopy(src, sizeof(src), old_path);
+    char old_abs[CM_MAX_PATH];
+    cm_abspath(src, old_abs, sizeof(old_abs));
+    if (strcmp(old_abs, ed->root_dir) == 0) {
+        snprintf(ed->status_msg, sizeof(ed->status_msg), "Cannot rename project root");
+        return false;
+    }
+
+    char parent[CM_MAX_PATH];
+    char target[CM_MAX_PATH];
+    cm_path_dirname(parent, sizeof(parent), old_abs);
+    cm_path_join(target, sizeof(target), parent, clean);
+    if (strcmp(old_abs, target) == 0) return true;
+
+    if (cm_file_exists(target) && cm_strcasecmp(old_abs, target) != 0) {
+        snprintf(ed->status_msg, sizeof(ed->status_msg), "Already exists: %.200s", clean);
+        return false;
+    }
+    if (!cm_rename_path(old_abs, target)) {
+        snprintf(ed->status_msg, sizeof(ed->status_msg), "Rename failed");
+        return false;
+    }
+
+    char new_abs[CM_MAX_PATH];
+    cm_abspath(target, new_abs, sizeof(new_abs));
+    size_t old_len = strlen(old_abs);
+    size_t new_len = strlen(new_abs);
+    for (size_t i = 0; i < ed->tab_count; i++) {
+        if (strcmp(ed->tabs[i].path, old_abs) == 0) {
+            cm_strcopy(ed->tabs[i].path, sizeof(ed->tabs[i].path), new_abs);
+            cm_strcopy(ed->tabs[i].name, sizeof(ed->tabs[i].name), cm_path_basename(new_abs));
+        } else if (old_len > 0 &&
+                   strncmp(ed->tabs[i].path, old_abs, old_len) == 0 &&
+                   ed->tabs[i].path[old_len] == '/') {
+            size_t rest_len = strlen(ed->tabs[i].path + old_len);
+            if (new_len + rest_len < sizeof(ed->tabs[i].path)) {
+                char updated[CM_MAX_PATH];
+                memcpy(updated, new_abs, new_len);
+                memcpy(updated + new_len, ed->tabs[i].path + old_len, rest_len + 1);
+                memcpy(ed->tabs[i].path, updated, new_len + rest_len + 1);
+            }
+        }
+    }
+
+    cm_ftree_refresh(&ed->tree);
+    cm_ftree_set_expanded(&ed->tree, parent, true);
+    select_tree_path(ed, new_abs);
+    cm_ed_recompile(ed);
+    snprintf(ed->status_msg, sizeof(ed->status_msg), "Renamed to %.200s", clean);
+    return true;
+}
+
+bool cm_ed_delete_item(CMEditorState *ed, const char *path) {
+    if (!ed || !path || !*path) return false;
+    char target[CM_MAX_PATH];
+    cm_strcopy(target, sizeof(target), path);
+    char target_abs[CM_MAX_PATH];
+    cm_abspath(target, target_abs, sizeof(target_abs));
+    if (strcmp(target_abs, ed->root_dir) == 0) {
+        snprintf(ed->status_msg, sizeof(ed->status_msg), "Cannot delete project root");
+        return false;
+    }
+
+    char base[256];
+    cm_strcopy(base, sizeof(base), cm_path_basename(target_abs));
+    if (!cm_remove_recursive(target_abs)) {
+        snprintf(ed->status_msg, sizeof(ed->status_msg), "Delete failed");
+        return false;
+    }
+
+    size_t tlen = strlen(target_abs);
+    for (int i = (int)ed->tab_count - 1; i >= 0; i--) {
+        if (strcmp(ed->tabs[i].path, target_abs) == 0 ||
+            (tlen > 0 && strncmp(ed->tabs[i].path, target_abs, tlen) == 0 &&
+             ed->tabs[i].path[tlen] == '/')) {
+            cm_ed_close_tab(ed, i);
+        }
+    }
+
+    cm_ftree_refresh(&ed->tree);
+    if (ed->tree.count == 0) {
+        ed->tree_sel = 0;
+    } else if (ed->tree_sel >= ed->tree.count) {
+        ed->tree_sel = ed->tree.count - 1;
+    }
+    cm_ed_recompile(ed);
+    snprintf(ed->status_msg, sizeof(ed->status_msg), "Deleted %.200s", base);
+    return true;
+}
+
+void cm_ed_modal_submit(CMEditorState *ed) {
     if (ed->modal == MODAL_NEW_FILE && ed->modal_input[0]) {
-        cm_path_join(target, sizeof(target), ed->modal_target, ed->modal_input);
-        char parent[CM_MAX_PATH];
-        cm_path_dirname(parent, sizeof(parent), target);
-        cm_mkdir_p(parent);
-        if (!cm_file_exists(target)) {
-            const char *starter = cm_ends_with(target, ".cm")
-                ? "// New ClawMotion module\n"
-                : "";
-            cm_write_file(target, starter, strlen(starter));
-        }
-        cm_ftree_refresh(&ed->tree);
-        cm_ed_open_file(ed, target);
-        for (size_t i = 0; i < ed->tree.count; i++) {
-            if (strcmp(ed->tree.items[i]->path, target) == 0) {
-                ed->tree_sel = i;
-                break;
-            }
-        }
-        snprintf(ed->status_msg, sizeof(ed->status_msg), "Created %.200s", ed->modal_input);
+        cm_ed_create_file(ed, ed->modal_target, ed->modal_input);
     } else if (ed->modal == MODAL_NEW_FOLDER && ed->modal_input[0]) {
-        cm_path_join(target, sizeof(target), ed->modal_target, ed->modal_input);
-        if (cm_mkdir_p(target)) {
-            cm_ftree_refresh(&ed->tree);
-            for (size_t i = 0; i < ed->tree.count; i++) {
-                if (strcmp(ed->tree.items[i]->path, target) == 0) {
-                    ed->tree_sel = i;
-                    break;
-                }
-            }
-            snprintf(ed->status_msg, sizeof(ed->status_msg), "Created folder %.200s", ed->modal_input);
-        } else {
-            snprintf(ed->status_msg, sizeof(ed->status_msg), "Failed to create folder");
-        }
+        cm_ed_create_folder(ed, ed->modal_target, ed->modal_input);
     } else if (ed->modal == MODAL_RENAME && ed->modal_input[0]) {
-        char parent[CM_MAX_PATH];
-        cm_path_dirname(parent, sizeof(parent), ed->modal_target);
-        cm_path_join(target, sizeof(target), parent, ed->modal_input);
-        if (cm_rename_path(ed->modal_target, target)) {
-            for (size_t i = 0; i < ed->tab_count; i++) {
-                if (strcmp(ed->tabs[i].path, ed->modal_target) == 0) {
-                    cm_strcopy(ed->tabs[i].path, sizeof(ed->tabs[i].path), target);
-                    cm_strcopy(ed->tabs[i].name, sizeof(ed->tabs[i].name), cm_path_basename(target));
-                }
-            }
-            cm_ftree_refresh(&ed->tree);
-            cm_ed_recompile(ed);
-            snprintf(ed->status_msg, sizeof(ed->status_msg), "Renamed to %.200s", ed->modal_input);
-        } else {
-            snprintf(ed->status_msg, sizeof(ed->status_msg), "Rename failed");
-        }
+        cm_ed_rename_item(ed, ed->modal_target, ed->modal_input);
     } else if (ed->modal == MODAL_DELETE_CONFIRM) {
         if (ed->modal_input[0] == 'y' || ed->modal_input[0] == 'Y') {
-            if (cm_remove_recursive(ed->modal_target)) {
-                for (int i = (int)ed->tab_count - 1; i >= 0; i--) {
-                    if (strcmp(ed->tabs[i].path, ed->modal_target) == 0) {
-                        cm_ed_close_tab(ed, i);
-                    }
-                }
-                cm_ftree_refresh(&ed->tree);
-                if (ed->tree_sel >= ed->tree.count && ed->tree.count > 0) {
-                    ed->tree_sel = ed->tree.count - 1;
-                }
-                cm_ed_recompile(ed);
-                snprintf(ed->status_msg, sizeof(ed->status_msg), "Deleted %s",
-                         cm_path_basename(ed->modal_target));
-            } else {
-                snprintf(ed->status_msg, sizeof(ed->status_msg), "Delete failed");
-            }
+            cm_ed_delete_item(ed, ed->modal_target);
         }
     }
     ed->modal = MODAL_NONE;

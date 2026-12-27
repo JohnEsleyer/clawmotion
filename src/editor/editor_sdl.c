@@ -111,6 +111,22 @@ typedef struct {
     int                last_tl_click_idx;
     double             last_tl_click_ms;
 
+    /* Inline Explorer delete confirmation & inline file/folder editor */
+    char               confirm_del_path[CM_MAX_PATH];
+    int                inline_kind;       /* 0=none, 1=new file, 2=new folder, 3=rename */
+    char               inline_target_dir[CM_MAX_PATH];
+    char               inline_target_path[CM_MAX_PATH];
+    char               inline_buf[256];
+    int                inline_cursor;
+    bool               inline_sel_all;
+    float              inline_scroll_px;
+    SDL_FRect          inline_rect;
+    bool               inline_skip_row_click;
+
+    /* Explorer double-click tracking (for inline rename) */
+    int                last_tree_click_idx;
+    double             last_tree_click_ms;
+
     /* Cursor blink */
     double             blink_reset_ms;
 
@@ -120,6 +136,212 @@ typedef struct {
     CMCustomPayload    payloads[FRAME_PAY_CAP];
     size_t             pay_used;
 } CMStudioApp;
+
+enum {
+    INLINE_NONE = 0,
+    INLINE_NEW_FILE = 1,
+    INLINE_NEW_FOLDER = 2,
+    INLINE_RENAME = 3
+};
+
+static bool inline_has_non_ws(const char *s) {
+    if (!s) return false;
+    while (*s) {
+        if (*s != ' ' && *s != '\t' && *s != '\r' && *s != '\n') return true;
+        s++;
+    }
+    return false;
+}
+
+static void inline_reset(CMStudioApp *app) {
+    app->inline_kind = INLINE_NONE;
+    app->inline_target_dir[0] = '\0';
+    app->inline_target_path[0] = '\0';
+    app->inline_buf[0] = '\0';
+    app->inline_cursor = 0;
+    app->inline_sel_all = false;
+    app->inline_scroll_px = 0.0f;
+    app->inline_rect = (SDL_FRect){ 0, 0, 0, 0 };
+}
+
+static void inline_commit(CMStudioApp *app) {
+    if (app->inline_kind == INLINE_NONE) return;
+    int kind = app->inline_kind;
+    char tdir[CM_MAX_PATH];
+    char tpath[CM_MAX_PATH];
+    char name[256];
+    cm_strcopy(tdir, sizeof(tdir), app->inline_target_dir);
+    cm_strcopy(tpath, sizeof(tpath), app->inline_target_path);
+    cm_strcopy(name, sizeof(name), app->inline_buf);
+    inline_reset(app);
+
+    if (!inline_has_non_ws(name)) return;
+
+    if (kind == INLINE_NEW_FILE) {
+        if (cm_ed_create_file(&app->ed, tdir, name)) {
+            app->ed.center_view = VIEW_CODE;
+            app->ed.focus = FOCUS_EDITOR;
+        }
+    } else if (kind == INLINE_NEW_FOLDER) {
+        cm_ed_create_folder(&app->ed, tdir, name);
+        app->ed.focus = FOCUS_EXPLORER;
+    } else if (kind == INLINE_RENAME) {
+        cm_ed_rename_item(&app->ed, tpath, name);
+        app->ed.focus = FOCUS_EXPLORER;
+    }
+}
+
+static void inline_cancel(CMStudioApp *app) {
+    inline_reset(app);
+    app->ed.focus = FOCUS_EXPLORER;
+}
+
+static void begin_inline_new(CMStudioApp *app, int kind) {
+    if (app->inline_kind != INLINE_NONE) inline_commit(app);
+    app->confirm_del_path[0] = '\0';
+    app->ed.show_explorer = true;
+    app->ed.focus = FOCUS_EXPLORER;
+
+    char tdir[CM_MAX_PATH];
+    cm_strcopy(tdir, sizeof(tdir), cm_ftree_target_dir(&app->ed.tree, app->ed.tree_sel));
+    cm_ftree_set_expanded(&app->ed.tree, tdir, true);
+
+    app->inline_kind = kind;
+    cm_strcopy(app->inline_target_dir, sizeof(app->inline_target_dir), tdir);
+    app->inline_target_path[0] = '\0';
+    app->inline_buf[0] = '\0';
+    app->inline_cursor = 0;
+    app->inline_sel_all = false;
+    app->inline_scroll_px = 0.0f;
+    app->blink_reset_ms = cm_now_ms();
+}
+
+static void begin_inline_rename(CMStudioApp *app, const CMFileNode *n) {
+    if (!n || n->depth == 0) return;
+    char path_copy[CM_MAX_PATH];
+    char name_copy[256];
+    cm_strcopy(path_copy, sizeof(path_copy), n->path);
+    cm_strcopy(name_copy, sizeof(name_copy), n->name);
+
+    if (app->inline_kind != INLINE_NONE) inline_commit(app);
+    app->confirm_del_path[0] = '\0';
+    app->ed.show_explorer = true;
+    app->ed.focus = FOCUS_EXPLORER;
+
+    app->inline_kind = INLINE_RENAME;
+    app->inline_target_dir[0] = '\0';
+    cm_strcopy(app->inline_target_path, sizeof(app->inline_target_path), path_copy);
+    cm_strcopy(app->inline_buf, sizeof(app->inline_buf), name_copy);
+    app->inline_cursor = (int)strlen(app->inline_buf);
+    app->inline_sel_all = (app->inline_cursor > 0);
+    app->inline_scroll_px = 0.0f;
+    app->blink_reset_ms = cm_now_ms();
+}
+
+static void inline_insert_text(CMStudioApp *app, const char *text) {
+    if (!text || !*text) return;
+    if (app->inline_sel_all) {
+        app->inline_buf[0] = '\0';
+        app->inline_cursor = 0;
+        app->inline_sel_all = false;
+    }
+    size_t len = strlen(app->inline_buf);
+    for (const char *p = text; *p; p++) {
+        unsigned char ch = (unsigned char)*p;
+        if (ch < 32 || ch >= 127) continue;
+        if (len + 1 >= sizeof(app->inline_buf)) break;
+        memmove(app->inline_buf + app->inline_cursor + 1,
+                app->inline_buf + app->inline_cursor,
+                len - (size_t)app->inline_cursor + 1);
+        app->inline_buf[app->inline_cursor++] = (char)ch;
+        len++;
+    }
+    app->blink_reset_ms = cm_now_ms();
+}
+
+static void inline_backspace(CMStudioApp *app) {
+    if (app->inline_sel_all) {
+        app->inline_buf[0] = '\0';
+        app->inline_cursor = 0;
+        app->inline_sel_all = false;
+    } else if (app->inline_cursor > 0) {
+        size_t len = strlen(app->inline_buf);
+        memmove(app->inline_buf + app->inline_cursor - 1,
+                app->inline_buf + app->inline_cursor,
+                len - (size_t)app->inline_cursor + 1);
+        app->inline_cursor--;
+    }
+    app->blink_reset_ms = cm_now_ms();
+}
+
+static void inline_delete(CMStudioApp *app) {
+    if (app->inline_sel_all) {
+        app->inline_buf[0] = '\0';
+        app->inline_cursor = 0;
+        app->inline_sel_all = false;
+    } else {
+        size_t len = strlen(app->inline_buf);
+        if ((size_t)app->inline_cursor < len) {
+            memmove(app->inline_buf + app->inline_cursor,
+                    app->inline_buf + app->inline_cursor + 1,
+                    len - (size_t)app->inline_cursor);
+        }
+    }
+    app->blink_reset_ms = cm_now_ms();
+}
+
+static int inline_pos_from_mouse(CMStudioApp *app, float mx) {
+    float pad_x = 5.0f;
+    float rel = (mx - (app->inline_rect.x + pad_x)) + app->inline_scroll_px;
+    if (rel <= 0.0f) return 0;
+    size_t len = strlen(app->inline_buf);
+    float prev_w = 0.0f;
+    for (size_t i = 1; i <= len; i++) {
+        float w = cm_font_measure(&app->fonts, CM_FONT_UI, 12.0f, app->inline_buf, i);
+        if (rel < (prev_w + w) * 0.5f) return (int)(i - 1);
+        prev_w = w;
+    }
+    return (int)len;
+}
+
+static void format_aspect_ratio(int w, int h, char *out, size_t out_sz) {
+    if (w <= 0 || h <= 0) {
+        cm_strcopy(out, out_sz, "16:9");
+        return;
+    }
+    int a = w, b = h;
+    while (b != 0) {
+        int t = a % b;
+        a = b;
+        b = t;
+    }
+    int rw = w / a;
+    int rh = h / a;
+    if (rw > 32 || rh > 32) {
+        snprintf(out, out_sz, "%.2f:1", (double)w / (double)h);
+    } else {
+        snprintf(out, out_sz, "%d:%d", rw, rh);
+    }
+}
+
+static const char *truncate_ui_label(CMStudioApp *app, const char *text, float font_px, float max_w) {
+    if (!text || max_w <= 12.0f) return "";
+    size_t len = strlen(text);
+    if (cm_font_measure(&app->fonts, CM_FONT_UI, font_px, text, len) <= max_w) {
+        return text;
+    }
+    static char buf[280];
+    if (len > 255) len = 255;
+    while (len > 1) {
+        len--;
+        memcpy(buf, text, len);
+        memcpy(buf + len, "...", 4);
+        if (cm_font_measure(&app->fonts, CM_FONT_UI, font_px, buf, len + 3) <= max_w) {
+            return buf;
+        }
+    }
+    return "...";
+}
 
 static Clay_String frame_str(CMStudioApp *app, const char *s) {
     if (!s) s = "";
@@ -528,21 +750,44 @@ static void draw_viewport_canvas(CMClaySDLRenderer *r, SDL_FRect box, CMStudioAp
     app->vp_rect = box;
     if (box.w < 20.0f || box.h < 20.0f) return;
 
-    float vw = box.w;
-    float vh = vw * 9.0f / 16.0f;
-    if (vh > box.h) {
-        vh = box.h;
-        vw = vh * 16.0f / 9.0f;
+    /* Subtle dark stage frame so non-16:9 ratios sit cleanly centered */
+    cm_draw_rounded_rect(r, box.x, box.y, box.w, box.h, 8.0f, cm_rgba(7, 7, 11, 255));
+    cm_draw_rounded_border(r, box.x, box.y, box.w, box.h, 8.0f, 1.0f, cm_rgba(32, 29, 44, 255));
+
+    float pad = 8.0f;
+    float avail_w = fmaxf(16.0f, box.w - pad * 2.0f);
+    float avail_h = fmaxf(16.0f, box.h - pad * 2.0f);
+
+    int out_w = (app->ed.project && app->ed.project->output.width > 0)
+        ? app->ed.project->output.width : 1920;
+    int out_h = (app->ed.project && app->ed.project->output.height > 0)
+        ? app->ed.project->output.height : 1080;
+    float aspect = (float)out_w / (float)out_h;
+    if (aspect < 0.1f) aspect = 0.1f;
+    if (aspect > 10.0f) aspect = 10.0f;
+
+    float vw = avail_w;
+    float vh = vw / aspect;
+    if (vh > avail_h) {
+        vh = avail_h;
+        vw = vh * aspect;
     }
     float vx = box.x + (box.w - vw) * 0.5f;
     float vy = box.y + (box.h - vh) * 0.5f;
 
-    int pw = (int)roundf(vw * r->dpi_scale);
-    int ph = (int)roundf(vh * r->dpi_scale);
-    if (pw < 32) pw = 32;
-    if (ph < 18) ph = 18;
-    if (pw > 960) pw = 960;
-    if (ph > 540) ph = 540;
+    /* Scale render buffer proportionally to preserve exact project aspect ratio */
+    float target_pw = vw * r->dpi_scale;
+    float target_ph = vh * r->dpi_scale;
+    const float max_dim = 960.0f;
+    if (target_pw > max_dim || target_ph > max_dim) {
+        float s = max_dim / fmaxf(target_pw, target_ph);
+        target_pw *= s;
+        target_ph *= s;
+    }
+    int pw = (int)roundf(target_pw);
+    int ph = (int)roundf(target_ph);
+    if (pw < 16) pw = 16;
+    if (ph < 16) ph = 16;
 
     if (!app->vp_fb || app->vp_tex_w != pw || app->vp_tex_h != ph) {
         cm_fb_free(app->vp_fb);
@@ -560,11 +805,13 @@ static void draw_viewport_canvas(CMClaySDLRenderer *r, SDL_FRect box, CMStudioAp
         SDL_UpdateTexture(app->vp_tex, NULL, app->vp_fb->pixels, pw * 4);
     }
 
-    float dpi = r->dpi_scale;
-    SDL_FRect dst = { vx * dpi, vy * dpi, vw * dpi, vh * dpi };
-    SDL_RenderCopyF(r->ren, app->vp_tex, NULL, &dst);
+    if (app->vp_tex) {
+        float dpi = r->dpi_scale;
+        SDL_FRect dst = { vx * dpi, vy * dpi, vw * dpi, vh * dpi };
+        SDL_RenderCopyF(r->ren, app->vp_tex, NULL, &dst);
+    }
     cm_draw_rounded_border(r, vx - 1.0f, vy - 1.0f, vw + 2.0f, vh + 2.0f,
-                           6.0f, 1.0f, cm_rgba(62, 54, 82, 255));
+                           4.0f, 1.0f, cm_rgba(72, 62, 96, 255));
 }
 
 static void draw_scrub_canvas(CMClaySDLRenderer *r, SDL_FRect box, CMStudioApp *app) {
@@ -598,6 +845,79 @@ static void draw_scrub_canvas(CMClaySDLRenderer *r, SDL_FRect box, CMStudioApp *
     cm_draw_circle(r, box.x + fill_w, box.y + box.h * 0.5f, 3.5f, cm_rgba(239, 68, 68, 255));
 }
 
+static void draw_inline_input(CMClaySDLRenderer *r, SDL_FRect box, CMStudioApp *app) {
+    app->inline_rect = box;
+    cm_draw_rounded_rect(r, box.x, box.y, box.w, box.h, 4.0f, cm_rgba(18, 16, 26, 255));
+    cm_draw_rounded_border(r, box.x, box.y, box.w, box.h, 4.0f, 1.0f, cm_rgba(168, 85, 247, 255));
+
+    float pad_x = 5.0f;
+    float inner_w = fmaxf(4.0f, box.w - pad_x * 2.0f);
+    size_t len = strlen(app->inline_buf);
+    float caret_x_full = cm_font_measure(r->fonts, CM_FONT_UI, 12.0f,
+                                         app->inline_buf, (size_t)app->inline_cursor);
+
+    if (caret_x_full - app->inline_scroll_px > inner_w - 2.0f) {
+        app->inline_scroll_px = caret_x_full - inner_w + 2.0f;
+    }
+    if (caret_x_full - app->inline_scroll_px < 0.0f) {
+        app->inline_scroll_px = caret_x_full;
+    }
+    if (app->inline_scroll_px < 0.0f) app->inline_scroll_px = 0.0f;
+
+    float dpi = r->dpi_scale;
+    SDL_Rect prev_clip;
+    bool had_clip = SDL_RenderIsClipEnabled(r->ren);
+    if (had_clip) SDL_RenderGetClipRect(r->ren, &prev_clip);
+
+    SDL_Rect sub = {
+        (int)floorf((box.x + 2.0f) * dpi),
+        (int)floorf((box.y + 1.0f) * dpi),
+        (int)ceilf(fmaxf(0.0f, box.w - 4.0f) * dpi),
+        (int)ceilf(fmaxf(0.0f, box.h - 2.0f) * dpi)
+    };
+    if (had_clip) {
+        SDL_Rect inter;
+        if (!SDL_IntersectRect(&prev_clip, &sub, &inter)) {
+            inter.x = prev_clip.x;
+            inter.y = prev_clip.y;
+            inter.w = 0;
+            inter.h = 0;
+        }
+        sub = inter;
+    }
+    SDL_RenderSetClipRect(r->ren, &sub);
+
+    float tx = box.x + pad_x - app->inline_scroll_px;
+    float lh = cm_font_line_height(r->fonts, CM_FONT_UI, 12.0f);
+    float ty = box.y + (box.h - lh) * 0.5f;
+
+    if (len == 0) {
+        const char *ph = (app->inline_kind == INLINE_NEW_FOLDER) ? "Folder name..."
+                       : (app->inline_kind == INLINE_NEW_FILE)   ? "File name..."
+                                                                 : "Name...";
+        cm_font_draw(r->fonts, CM_FONT_UI, 12.0f, box.x + pad_x, ty,
+                     ph, strlen(ph), cm_rgba(110, 114, 134, 255));
+    } else {
+        if (app->inline_sel_all) {
+            float tw = cm_font_measure(r->fonts, CM_FONT_UI, 12.0f, app->inline_buf, len);
+            cm_draw_rounded_rect(r, tx - 1.0f, box.y + 3.0f, tw + 2.0f, box.h - 6.0f,
+                                 2.0f, cm_rgba(124, 58, 237, 150));
+        }
+        cm_font_draw(r->fonts, CM_FONT_UI, 12.0f, tx, ty,
+                     app->inline_buf, len, cm_rgba(244, 244, 252, 255));
+    }
+
+    double blink = fmod(cm_now_ms() - app->blink_reset_ms, 1000.0);
+    if (blink < 560.0) {
+        float cx = tx + caret_x_full;
+        cm_draw_rounded_rect(r, cx, box.y + 3.0f, 1.5f, box.h - 6.0f,
+                             0.5f, cm_rgba(248, 113, 113, 255));
+    }
+
+    if (had_clip) SDL_RenderSetClipRect(r->ren, &prev_clip);
+    else SDL_RenderSetClipRect(r->ren, NULL);
+}
+
 static void custom_draw_cb(CMClaySDLRenderer *r, SDL_FRect box,
                            const CMCustomPayload *p, void *ctx) {
     CMStudioApp *app = (CMStudioApp *)ctx;
@@ -606,6 +926,7 @@ static void custom_draw_cb(CMClaySDLRenderer *r, SDL_FRect box,
         case CM_CUSTOM_TIMELINE_VIEW: draw_timeline_canvas(r, box, app); break;
         case CM_CUSTOM_VIEWPORT:      draw_viewport_canvas(r, box, app); break;
         case CM_CUSTOM_SCRUB_BAR:     draw_scrub_canvas(r, box, app); break;
+        case CM_CUSTOM_INLINE_INPUT:  draw_inline_input(r, box, app); break;
         default: break;
     }
 }
@@ -624,8 +945,6 @@ typedef enum {
     ACT_NONE = 0,
     ACT_NEW_FILE,
     ACT_NEW_FOLDER,
-    ACT_RENAME,
-    ACT_DELETE,
     ACT_REFRESH,
     ACT_TOGGLE_HIDDEN,
     ACT_TOGGLE_EXPLORER,
@@ -639,6 +958,9 @@ typedef enum {
     ACT_ZOOM_IN,
     ACT_JUMP_SELECTED_TL,
     ACT_TREE_ROW,
+    ACT_ROW_DELETE,
+    ACT_ROW_DELETE_YES,
+    ACT_ROW_DELETE_NO,
     ACT_OPEN_TAB,
     ACT_CLOSE_TAB
 } CMUIActionKind;
@@ -675,11 +997,15 @@ static void on_ui_hover(Clay_ElementId elementId, Clay_PointerData pointerData, 
 static void dispatch_ui_action(CMStudioApp *app, const CMUIAction *act) {
     CMEditorState *ed = &app->ed;
 
+    if (act->kind != ACT_ROW_DELETE &&
+        act->kind != ACT_ROW_DELETE_YES &&
+        act->kind != ACT_ROW_DELETE_NO) {
+        app->confirm_del_path[0] = '\0';
+    }
+
     switch (act->kind) {
-        case ACT_NEW_FILE:        cm_ed_begin_new_file(ed); break;
-        case ACT_NEW_FOLDER:      cm_ed_begin_new_folder(ed); break;
-        case ACT_RENAME:          cm_ed_begin_rename(ed); break;
-        case ACT_DELETE:          cm_ed_begin_delete(ed); break;
+        case ACT_NEW_FILE:        begin_inline_new(app, INLINE_NEW_FILE); break;
+        case ACT_NEW_FOLDER:      begin_inline_new(app, INLINE_NEW_FOLDER); break;
         case ACT_REFRESH:
             cm_ftree_refresh(&ed->tree);
             cm_ed_recompile(ed);
@@ -717,14 +1043,45 @@ static void dispatch_ui_action(CMStudioApp *app, const CMUIAction *act) {
         case ACT_TREE_ROW: {
             CMFileNode *n = cm_ftree_get(&ed->tree, (size_t)act->index);
             if (n) {
+                double now = cm_now_ms();
+                bool is_dbl = (app->last_tree_click_idx == act->index &&
+                               (now - app->last_tree_click_ms) < 400.0);
+                app->last_tree_click_idx = act->index;
+                app->last_tree_click_ms  = is_dbl ? 0.0 : now;
+
                 ed->tree_sel = (size_t)act->index;
-                if (n->is_dir) cm_ftree_toggle_expand(&ed->tree, n);
-                else {
+                if (is_dbl && n->depth > 0) {
+                    if (n->is_dir) cm_ftree_toggle_expand(&ed->tree, n);
+                    begin_inline_rename(app, n);
+                } else if (n->is_dir) {
+                    cm_ftree_toggle_expand(&ed->tree, n);
+                    ed->focus = FOCUS_EXPLORER;
+                } else {
                     cm_ed_open_file(ed, n->path);
                     ed->center_view = VIEW_CODE;
                     ed->focus = FOCUS_EDITOR;
                 }
             }
+            break;
+        }
+        case ACT_ROW_DELETE: {
+            CMFileNode *n = cm_ftree_get(&ed->tree, (size_t)act->index);
+            if (n && n->depth > 0) {
+                ed->tree_sel = (size_t)act->index;
+                ed->focus = FOCUS_EXPLORER;
+                cm_strcopy(app->confirm_del_path, sizeof(app->confirm_del_path), n->path);
+            }
+            break;
+        }
+        case ACT_ROW_DELETE_YES: {
+            if (app->confirm_del_path[0]) {
+                cm_ed_delete_item(ed, app->confirm_del_path);
+                app->confirm_del_path[0] = '\0';
+            }
+            break;
+        }
+        case ACT_ROW_DELETE_NO: {
+            app->confirm_del_path[0] = '\0';
             break;
         }
         case ACT_OPEN_TAB:
@@ -865,16 +1222,15 @@ static void build_layout(CMStudioApp *app, int win_w, int win_h) {
                         }));
                         CLAY_AUTO_ID({ .layout = { .sizing = { .width = CLAY_SIZING_GROW(0) } } }) {}
 
-                        struct { CMIconId ic; CMUIActionKind ak; bool active; } btns[] = {
-                            { CM_ICON_NEW_FILE,   ACT_NEW_FILE,      false },
-                            { CM_ICON_NEW_FOLDER, ACT_NEW_FOLDER,    false },
-                            { CM_ICON_RENAME,     ACT_RENAME,        false },
-                            { CM_ICON_TRASH,      ACT_DELETE,        false },
-                            { CM_ICON_REFRESH,    ACT_REFRESH,       false },
-                            { CM_ICON_EYE,        ACT_TOGGLE_HIDDEN, ed->tree.show_hidden }
+                        struct { CMIconId ic; CMUIActionKind ak; bool active; const char *tip; } btns[] = {
+                            { CM_ICON_NEW_FILE,   ACT_NEW_FILE,      false,                "New File (Ctrl+N)" },
+                            { CM_ICON_NEW_FOLDER, ACT_NEW_FOLDER,    false,                "New Folder (F)" },
+                            { CM_ICON_REFRESH,    ACT_REFRESH,       false,                "Refresh (Ctrl+R)" },
+                            { CM_ICON_EYE,        ACT_TOGGLE_HIDDEN, ed->tree.show_hidden,
+                              ed->tree.show_hidden ? "Hide Dotfiles (.)" : "Show Dotfiles (.)" }
                         };
-                        for (int b = 0; b < 6; b++) {
-                            CLAY_AUTO_ID({
+                        for (int b = 0; b < 4; b++) {
+                            CLAY(CLAY_IDI("ExpBtn", (uint32_t)b), {
                                 .layout = {
                                     .sizing = { .width = CLAY_SIZING_FIXED(24), .height = CLAY_SIZING_FIXED(24) },
                                     .childAlignment = { .x = CLAY_ALIGN_X_CENTER, .y = CLAY_ALIGN_Y_CENTER }
@@ -887,6 +1243,33 @@ static void build_layout(CMStudioApp *app, int win_w, int win_h) {
                                 icon_el(app, btns[b].ic, 14.0f,
                                         btns[b].active ? cm_rgba(196, 146, 255, 255)
                                                        : cm_rgba(162, 166, 186, 255));
+                                if (Clay_Hovered()) {
+                                    Clay_FloatingAttachPointType ea = (b == 3)
+                                        ? CLAY_ATTACH_POINT_RIGHT_TOP : CLAY_ATTACH_POINT_CENTER_TOP;
+                                    Clay_FloatingAttachPointType pa = (b == 3)
+                                        ? CLAY_ATTACH_POINT_RIGHT_BOTTOM : CLAY_ATTACH_POINT_CENTER_BOTTOM;
+                                    CLAY(CLAY_IDI("ExpTip", (uint32_t)b), {
+                                        .layout = { .padding = { 8, 8, 4, 4 } },
+                                        .cornerRadius = CLAY_CORNER_RADIUS(5),
+                                        .backgroundColor = (Clay_Color){ 28, 25, 42, 250 },
+                                        .border = { .width = CLAY_BORDER_OUTSIDE(1),
+                                                    .color = (Clay_Color){ 78, 70, 108, 255 } },
+                                        .floating = {
+                                            .offset = { 0, 6 },
+                                            .zIndex = 200,
+                                            .attachPoints = { .element = ea, .parent = pa },
+                                            .pointerCaptureMode = CLAY_POINTER_CAPTURE_MODE_PASSTHROUGH,
+                                            .attachTo = CLAY_ATTACH_TO_PARENT,
+                                            .clipTo = CLAY_CLIP_TO_NONE
+                                        }
+                                    }) {
+                                        CLAY_TEXT(frame_str(app, btns[b].tip), CLAY_TEXT_CONFIG({
+                                            .fontId = CM_FONT_UI, .fontSize = 11,
+                                            .textColor = COL_TEXT,
+                                            .wrapMode = CLAY_TEXT_WRAP_NONE
+                                        }));
+                                    }
+                                }
                             }
                         }
                     }
@@ -900,26 +1283,47 @@ static void build_layout(CMStudioApp *app, int win_w, int win_h) {
                         },
                         .clip = { .vertical = true, .childOffset = Clay_GetScrollOffset() }
                     }) {
+                        bool inline_creating = (app->inline_kind == INLINE_NEW_FILE ||
+                                                app->inline_kind == INLINE_NEW_FOLDER);
+                        bool inline_inserted = false;
+
                         for (size_t i = 0; i < ed->tree.count; i++) {
                             CMFileNode *n = ed->tree.items[i];
                             bool sel = (i == ed->tree_sel);
                             bool mod = (!n->is_dir && cm_ed_is_file_modified(ed, n->path));
+                            bool is_root = (n->depth == 0);
+                            bool is_renaming = (app->inline_kind == INLINE_RENAME &&
+                                                strcmp(app->inline_target_path, n->path) == 0);
+                            bool is_del_confirm = (!is_root && !is_renaming && app->confirm_del_path[0] &&
+                                                   strcmp(app->confirm_del_path, n->path) == 0);
                             float indent = (float)(n->depth * 14);
                             if (indent > 70.0f) indent = 70.0f;
 
                             CLAY(CLAY_IDI("TreeRow", (uint32_t)i), {
                                 .layout = {
                                     .sizing = { .width = CLAY_SIZING_GROW(0), .height = CLAY_SIZING_FIXED(26) },
-                                    .padding = { (uint16_t)(6 + indent), 8, 0, 0 },
-                                    .childGap = 6,
+                                    .padding = { (uint16_t)(6 + indent), 6, 0, 0 },
+                                    .childGap = 5,
                                     .childAlignment = { .y = CLAY_ALIGN_Y_CENTER }
                                 },
                                 .cornerRadius = CLAY_CORNER_RADIUS(6),
-                                .backgroundColor = sel
-                                    ? (ed->focus == FOCUS_EXPLORER ? COL_ACTIVE : COL_ELEVATED)
-                                    : (Clay_Hovered() ? COL_HOVER : COL_CLEAR)
+                                .backgroundColor = is_renaming
+                                    ? COL_ELEVATED
+                                    : (is_del_confirm
+                                        ? (Clay_Color){ 64, 22, 30, 255 }
+                                        : (sel
+                                            ? (ed->focus == FOCUS_EXPLORER ? COL_ACTIVE : COL_ELEVATED)
+                                            : (Clay_Hovered() ? COL_HOVER : COL_CLEAR)))
                             }) {
-                                Clay_OnHover(on_ui_hover, reg_act(ACT_TREE_ROW, (int)i));
+                                bool row_hov = Clay_Hovered();
+                                bool show_del = (!is_root && !is_renaming && !is_del_confirm && (sel || row_hov));
+                                float right_reserve = is_del_confirm ? 46.0f : (show_del ? 24.0f : 0.0f);
+                                if (mod && !is_renaming) right_reserve += 12.0f;
+                                float name_max_w = 228.0f - (6.0f + indent + 6.0f + 11.0f + 5.0f + 14.0f + 5.0f + right_reserve);
+
+                                if (!is_renaming) {
+                                    Clay_OnHover(on_ui_hover, reg_act(ACT_TREE_ROW, (int)i));
+                                }
                                 if (n->is_dir) {
                                     icon_el(app,
                                             n->is_expanded ? CM_ICON_CHEVRON_DOWN : CM_ICON_CHEVRON_RIGHT,
@@ -930,28 +1334,150 @@ static void build_layout(CMStudioApp *app, int win_w, int win_h) {
                                     }) {}
                                 }
                                 icon_el(app, file_icon(n), 14.0f, file_icon_color(n));
-                                CLAY_TEXT(frame_str(app, n->name), CLAY_TEXT_CONFIG({
-                                    .fontId = CM_FONT_UI,
-                                    .fontSize = 12,
-                                    .textColor = sel ? (Clay_Color){ 255, 255, 255, 255 }
-                                                     : (n->is_dir ? COL_TEXT : COL_MUTED),
-                                    .wrapMode = CLAY_TEXT_WRAP_NONE
-                                }));
-                                CLAY_AUTO_ID({
-                                    .layout = { .sizing = { .width = CLAY_SIZING_GROW(0) } }
-                                }) {}
-                                if (mod) {
-                                    CLAY_AUTO_ID({
+
+                                if (is_renaming) {
+                                    CMCustomPayload *ip = frame_payload(app, CM_CUSTOM_INLINE_INPUT,
+                                                                        CM_ICON_RENAME,
+                                                                        cm_rgba(255, 255, 255, 255));
+                                    CLAY(CLAY_ID("InlineRenameInput"), {
                                         .layout = {
-                                            .sizing = {
-                                                .width = CLAY_SIZING_FIXED(6),
-                                                .height = CLAY_SIZING_FIXED(6)
-                                            }
+                                            .sizing = { .width = CLAY_SIZING_GROW(0), .height = CLAY_SIZING_FIXED(20) }
                                         },
-                                        .cornerRadius = CLAY_CORNER_RADIUS(3),
-                                        .backgroundColor = COL_ACCENT
+                                        .custom = { .customData = ip }
+                                    }) {}
+                                } else {
+                                    const char *disp_name = truncate_ui_label(app, n->name, 12.0f, name_max_w);
+                                    CLAY_TEXT(frame_str(app, disp_name), CLAY_TEXT_CONFIG({
+                                        .fontId = CM_FONT_UI,
+                                        .fontSize = 12,
+                                        .textColor = sel ? (Clay_Color){ 255, 255, 255, 255 }
+                                                         : (n->is_dir ? COL_TEXT : COL_MUTED),
+                                        .wrapMode = CLAY_TEXT_WRAP_NONE
+                                    }));
+                                    CLAY_AUTO_ID({
+                                        .layout = { .sizing = { .width = CLAY_SIZING_GROW(0) } }
+                                    }) {}
+                                    if (mod) {
+                                        CLAY_AUTO_ID({
+                                            .layout = {
+                                                .sizing = {
+                                                    .width = CLAY_SIZING_FIXED(6),
+                                                    .height = CLAY_SIZING_FIXED(6)
+                                                }
+                                            },
+                                            .cornerRadius = CLAY_CORNER_RADIUS(3),
+                                            .backgroundColor = COL_ACCENT
+                                        }) {}
+                                    }
+                                    if (is_del_confirm) {
+                                        CLAY(CLAY_IDI("RowDelYes", (uint32_t)i), {
+                                            .layout = {
+                                                .sizing = { .width = CLAY_SIZING_FIXED(18), .height = CLAY_SIZING_FIXED(18) },
+                                                .childAlignment = { .x = CLAY_ALIGN_X_CENTER, .y = CLAY_ALIGN_Y_CENTER }
+                                            },
+                                            .cornerRadius = CLAY_CORNER_RADIUS(4),
+                                            .backgroundColor = Clay_Hovered() ? COL_ACCENT : (Clay_Color){ 120, 32, 42, 255 }
+                                        }) {
+                                            Clay_OnHover(on_ui_hover, reg_act(ACT_ROW_DELETE_YES, (int)i));
+                                            icon_el(app, CM_ICON_CHECK, 11.0f, cm_rgba(255, 255, 255, 255));
+                                        }
+                                        CLAY(CLAY_IDI("RowDelNo", (uint32_t)i), {
+                                            .layout = {
+                                                .sizing = { .width = CLAY_SIZING_FIXED(18), .height = CLAY_SIZING_FIXED(18) },
+                                                .childAlignment = { .x = CLAY_ALIGN_X_CENTER, .y = CLAY_ALIGN_Y_CENTER }
+                                            },
+                                            .cornerRadius = CLAY_CORNER_RADIUS(4),
+                                            .backgroundColor = Clay_Hovered() ? COL_HOVER : COL_ELEVATED
+                                        }) {
+                                            Clay_OnHover(on_ui_hover, reg_act(ACT_ROW_DELETE_NO, (int)i));
+                                            icon_el(app, CM_ICON_CLOSE, 9.0f, cm_rgba(210, 214, 228, 255));
+                                        }
+                                    } else if (show_del) {
+                                        CLAY(CLAY_IDI("RowDel", (uint32_t)i), {
+                                            .layout = {
+                                                .sizing = { .width = CLAY_SIZING_FIXED(18), .height = CLAY_SIZING_FIXED(18) },
+                                                .childAlignment = { .x = CLAY_ALIGN_X_CENTER, .y = CLAY_ALIGN_Y_CENTER }
+                                            },
+                                            .cornerRadius = CLAY_CORNER_RADIUS(4),
+                                            .backgroundColor = Clay_Hovered() ? (Clay_Color){ 90, 28, 38, 255 } : COL_CLEAR
+                                        }) {
+                                            bool del_hov = Clay_Hovered();
+                                            Clay_OnHover(on_ui_hover, reg_act(ACT_ROW_DELETE, (int)i));
+                                            icon_el(app, CM_ICON_TRASH, 11.5f,
+                                                    del_hov ? cm_rgba(252, 165, 165, 255)
+                                                            : cm_rgba(148, 152, 172, 255));
+                                        }
+                                    }
+                                }
+                            }
+
+                            /* Insert inline New File / New Folder input directly inside its target folder */
+                            if (inline_creating && !inline_inserted &&
+                                strcmp(n->path, app->inline_target_dir) == 0) {
+                                float new_indent = (float)((n->depth + 1) * 14);
+                                if (new_indent > 70.0f) new_indent = 70.0f;
+                                bool is_dir_new = (app->inline_kind == INLINE_NEW_FOLDER);
+                                CMCustomPayload *ip = frame_payload(app, CM_CUSTOM_INLINE_INPUT,
+                                                                    CM_ICON_NEW_FILE,
+                                                                    cm_rgba(255, 255, 255, 255));
+                                CLAY(CLAY_ID("InlineCreateRow"), {
+                                    .layout = {
+                                        .sizing = { .width = CLAY_SIZING_GROW(0), .height = CLAY_SIZING_FIXED(26) },
+                                        .padding = { (uint16_t)(6 + new_indent), 6, 0, 0 },
+                                        .childGap = 5,
+                                        .childAlignment = { .y = CLAY_ALIGN_Y_CENTER }
+                                    },
+                                    .cornerRadius = CLAY_CORNER_RADIUS(6),
+                                    .backgroundColor = COL_ELEVATED
+                                }) {
+                                    CLAY_AUTO_ID({
+                                        .layout = { .sizing = { .width = CLAY_SIZING_FIXED(11) } }
+                                    }) {}
+                                    icon_el(app,
+                                            is_dir_new ? CM_ICON_FOLDER : CM_ICON_FILE_CM,
+                                            14.0f,
+                                            is_dir_new ? cm_rgba(196, 181, 253, 255)
+                                                       : cm_rgba(248, 113, 113, 255));
+                                    CLAY(CLAY_ID("InlineCreateInput"), {
+                                        .layout = {
+                                            .sizing = { .width = CLAY_SIZING_GROW(0), .height = CLAY_SIZING_FIXED(20) }
+                                        },
+                                        .custom = { .customData = ip }
                                     }) {}
                                 }
+                                inline_inserted = true;
+                            }
+                        }
+
+                        if (inline_creating && !inline_inserted) {
+                            bool is_dir_new = (app->inline_kind == INLINE_NEW_FOLDER);
+                            CMCustomPayload *ip = frame_payload(app, CM_CUSTOM_INLINE_INPUT,
+                                                                CM_ICON_NEW_FILE,
+                                                                cm_rgba(255, 255, 255, 255));
+                            CLAY(CLAY_ID("InlineCreateRowFallback"), {
+                                .layout = {
+                                    .sizing = { .width = CLAY_SIZING_GROW(0), .height = CLAY_SIZING_FIXED(26) },
+                                    .padding = { 20, 6, 0, 0 },
+                                    .childGap = 5,
+                                    .childAlignment = { .y = CLAY_ALIGN_Y_CENTER }
+                                },
+                                .cornerRadius = CLAY_CORNER_RADIUS(6),
+                                .backgroundColor = COL_ELEVATED
+                            }) {
+                                CLAY_AUTO_ID({
+                                    .layout = { .sizing = { .width = CLAY_SIZING_FIXED(11) } }
+                                }) {}
+                                icon_el(app,
+                                        is_dir_new ? CM_ICON_FOLDER : CM_ICON_FILE_CM,
+                                        14.0f,
+                                        is_dir_new ? cm_rgba(196, 181, 253, 255)
+                                                   : cm_rgba(248, 113, 113, 255));
+                                CLAY(CLAY_ID("InlineCreateInputFallback"), {
+                                    .layout = {
+                                        .sizing = { .width = CLAY_SIZING_GROW(0), .height = CLAY_SIZING_FIXED(20) }
+                                    },
+                                    .custom = { .customData = ip }
+                                }) {}
                             }
                         }
                     }
@@ -1174,6 +1700,21 @@ static void build_layout(CMStudioApp *app, int win_w, int win_h) {
             /* ---- RIGHT: LIVE VIEWPORT & DIAGNOSTICS ---- */
             if (ed->show_preview) {
                 float prv_w = fmaxf(280.0f, (float)win_w * 0.31f);
+                int out_w = (ed->project && ed->project->output.width > 0)
+                    ? ed->project->output.width : 1920;
+                int out_h = (ed->project && ed->project->output.height > 0)
+                    ? ed->project->output.height : 1080;
+                float aspect = (float)out_w / (float)out_h;
+                if (aspect < 0.1f) aspect = 0.1f;
+                if (aspect > 10.0f) aspect = 10.0f;
+                float inner_w = prv_w - 24.0f;
+                float max_vp_h = fmaxf(180.0f, (float)win_h - 280.0f);
+                float vp_h = (aspect < 1.0f)
+                    ? max_vp_h
+                    : fminf(max_vp_h, fmaxf(160.0f, (inner_w - 16.0f) / aspect + 16.0f));
+                char ratio_buf[24];
+                format_aspect_ratio(out_w, out_h, ratio_buf, sizeof(ratio_buf));
+
                 CLAY(CLAY_ID("PreviewPanel"), {
                     .layout = {
                         .sizing = { .width = CLAY_SIZING_FIXED(prv_w), .height = CLAY_SIZING_GROW(0) },
@@ -1196,11 +1737,9 @@ static void build_layout(CMStudioApp *app, int win_w, int win_h) {
                             .fontId = CM_FONT_UI, .fontSize = 11, .textColor = COL_DIM
                         }));
                         CLAY_AUTO_ID({ .layout = { .sizing = { .width = CLAY_SIZING_GROW(0) } } }) {}
-                        char vmeta[96];
-                        snprintf(vmeta, sizeof(vmeta), "%dx%d  ·  %.2fs",
-                                 ed->project ? ed->project->output.width : 1920,
-                                 ed->project ? ed->project->output.height : 1080,
-                                 cur_sec);
+                        char vmeta[112];
+                        snprintf(vmeta, sizeof(vmeta), "%dx%d (%s)  ·  %.2fs",
+                                 out_w, out_h, ratio_buf, cur_sec);
                         CLAY_TEXT(frame_str(app, vmeta), CLAY_TEXT_CONFIG({
                             .fontId = CM_FONT_MONO, .fontSize = 11, .textColor = COL_MUTED
                         }));
@@ -1210,7 +1749,7 @@ static void build_layout(CMStudioApp *app, int win_w, int win_h) {
                                                           CM_ICON_EYE, cm_rgba(255, 255, 255, 255));
                     CLAY(CLAY_ID("ViewportCanvas"), {
                         .layout = {
-                            .sizing = { .width = CLAY_SIZING_GROW(0), .height = CLAY_SIZING_FIXED(prv_w * 0.54f) }
+                            .sizing = { .width = CLAY_SIZING_GROW(0), .height = CLAY_SIZING_FIXED(vp_h) }
                         },
                         .custom = { .customData = vp_p }
                     }) {}
@@ -1331,8 +1870,7 @@ static void build_layout(CMStudioApp *app, int win_w, int win_h) {
             }));
         }
 
-        /* ======== STATUS / MODAL BAR ======== */
-        bool has_modal = (ed->modal != MODAL_NONE);
+        /* ======== STATUS BAR ======== */
         CLAY(CLAY_ID("StatusBar"), {
             .layout = {
                 .sizing = { .width = CLAY_SIZING_GROW(0), .height = CLAY_SIZING_FIXED(26) },
@@ -1340,23 +1878,18 @@ static void build_layout(CMStudioApp *app, int win_w, int win_h) {
                 .childAlignment = { .y = CLAY_ALIGN_Y_CENTER },
                 .childGap = 8
             },
-            .backgroundColor = has_modal
-                ? (Clay_Color){ 88, 28, 135, 255 }
-                : (Clay_Color){ 24, 20, 34, 255 },
-            .border = { .width = { .top = 1 }, .color = has_modal ? COL_VIOLET : COL_BORDER }
+            .backgroundColor = (Clay_Color){ 24, 20, 34, 255 },
+            .border = { .width = { .top = 1 }, .color = COL_BORDER }
         }) {
-            if (has_modal) {
-                char mline[512];
-                snprintf(mline, sizeof(mline), "%s%s_", ed->modal_prompt, ed->modal_input);
-                CLAY_TEXT(frame_str(app, mline), CLAY_TEXT_CONFIG({
-                    .fontId = CM_FONT_MONO, .fontSize = 12,
-                    .textColor = (Clay_Color){ 255, 255, 255, 255 }
+            CLAY_TEXT(frame_str(app, ed->status_msg), CLAY_TEXT_CONFIG({
+                .fontId = CM_FONT_UI, .fontSize = 11, .textColor = COL_MUTED
+            }));
+            CLAY_AUTO_ID({ .layout = { .sizing = { .width = CLAY_SIZING_GROW(0) } } }) {}
+            if (ed->focus == FOCUS_EXPLORER) {
+                CLAY_TEXT(CLAY_STRING("Double-click / F2: Rename  ·  Trash: Delete"), CLAY_TEXT_CONFIG({
+                    .fontId = CM_FONT_UI, .fontSize = 11, .textColor = COL_DIM
                 }));
             } else {
-                CLAY_TEXT(frame_str(app, ed->status_msg), CLAY_TEXT_CONFIG({
-                    .fontId = CM_FONT_UI, .fontSize = 11, .textColor = COL_MUTED
-                }));
-                CLAY_AUTO_ID({ .layout = { .sizing = { .width = CLAY_SIZING_GROW(0) } } }) {}
                 CMTab *at = cm_ed_active_tab(ed);
                 if (at && ed->center_view == VIEW_CODE) {
                     char curbuf[96];
@@ -1469,6 +2002,7 @@ int cm_run_sdl_editor(const char *start_path) {
     app.code_font_px   = 13.5f;
     app.code_gutter_w  = 56.0f;
     app.last_tl_click_idx = -1;
+    app.last_tree_click_idx = -1;
     app.blink_reset_ms = cm_now_ms();
     g_app = &app;
 
@@ -1538,8 +2072,21 @@ int cm_run_sdl_editor(const char *start_path) {
                 app.mouse_y    = (float)ev.button.y;
                 app.mouse_down = true;
                 g_left_clicked = true;
+                app.inline_skip_row_click = false;
                 SDL_Keymod mod = SDL_GetModState();
                 bool shift = (mod & KMOD_SHIFT) != 0;
+
+                if (app.inline_kind != INLINE_NONE) {
+                    if (pt_in_f(app.mouse_x, app.mouse_y, app.inline_rect)) {
+                        app.inline_sel_all = false;
+                        app.inline_cursor = inline_pos_from_mouse(&app, app.mouse_x);
+                        app.blink_reset_ms = now_ms;
+                        g_left_clicked = false;
+                        continue;
+                    }
+                    inline_commit(&app);
+                    app.inline_skip_row_click = true;
+                }
 
                 if (pt_in_f(app.mouse_x, app.mouse_y, app.scrub_rect)) {
                     app.ed.focus = FOCUS_TIMELINE;
@@ -1629,21 +2176,10 @@ int cm_run_sdl_editor(const char *start_path) {
                     wheel_y = (float)ev.wheel.y * 24.0f;
                 }
             } else if (ev.type == SDL_TEXTINPUT) {
-                if (app.ed.modal != MODAL_NONE) {
-                    if (app.ed.modal == MODAL_DELETE_CONFIRM) {
-                        if (ev.text.text[0] == 'y' || ev.text.text[0] == 'Y') {
-                            app.ed.modal_input[0] = 'y';
-                            app.ed.modal_input[1] = '\0';
-                            cm_ed_modal_submit(&app.ed);
-                        } else {
-                            cm_ed_modal_cancel(&app.ed);
-                        }
-                    } else {
-                        size_t l  = strlen(app.ed.modal_input);
-                        size_t al = strlen(ev.text.text);
-                        if (l + al < sizeof(app.ed.modal_input)) {
-                            memcpy(app.ed.modal_input + l, ev.text.text, al + 1);
-                        }
+                if (app.inline_kind != INLINE_NONE) {
+                    SDL_Keymod mod = SDL_GetModState();
+                    if (!(mod & (KMOD_CTRL | KMOD_GUI))) {
+                        inline_insert_text(&app, ev.text.text);
                     }
                 } else if (app.ed.focus == FOCUS_EDITOR && app.ed.center_view == VIEW_CODE) {
                     SDL_Keymod mod = SDL_GetModState();
@@ -1661,10 +2197,15 @@ int cm_run_sdl_editor(const char *start_path) {
                     app.ed.last_play_ms = cm_now_ms();
                 } else if (app.ed.focus == FOCUS_EXPLORER) {
                     char ch = ev.text.text[0];
-                    if (ch == 'n') cm_ed_begin_new_file(&app.ed);
-                    else if (ch == 'N' || ch == 'f') cm_ed_begin_new_folder(&app.ed);
-                    else if (ch == 'r') cm_ed_begin_rename(&app.ed);
-                    else if (ch == 'd') cm_ed_begin_delete(&app.ed);
+                    if (ch == 'n') begin_inline_new(&app, INLINE_NEW_FILE);
+                    else if (ch == 'N' || ch == 'f') begin_inline_new(&app, INLINE_NEW_FOLDER);
+                    else if (ch == 'r') begin_inline_rename(&app, cm_ftree_get(&app.ed.tree, app.ed.tree_sel));
+                    else if (ch == 'd') {
+                        CMFileNode *n = cm_ftree_get(&app.ed.tree, app.ed.tree_sel);
+                        if (n && n->depth > 0) {
+                            cm_strcopy(app.confirm_del_path, sizeof(app.confirm_del_path), n->path);
+                        }
+                    }
                     else if (ch == '.') {
                         app.ed.tree.show_hidden = !app.ed.tree.show_hidden;
                         cm_ftree_refresh(&app.ed.tree);
@@ -1677,12 +2218,57 @@ int cm_run_sdl_editor(const char *start_path) {
                 bool shift = (mod & KMOD_SHIFT) != 0;
                 bool alt   = (mod & KMOD_ALT) != 0;
 
-                if (app.ed.modal != MODAL_NONE) {
-                    if (sym == SDLK_ESCAPE) cm_ed_modal_cancel(&app.ed);
-                    else if (sym == SDLK_RETURN) cm_ed_modal_submit(&app.ed);
-                    else if (sym == SDLK_BACKSPACE) {
-                        size_t l = strlen(app.ed.modal_input);
-                        if (l > 0) app.ed.modal_input[l - 1] = '\0';
+                if (app.inline_kind != INLINE_NONE) {
+                    if (sym == SDLK_ESCAPE) {
+                        inline_cancel(&app);
+                    } else if (sym == SDLK_RETURN || sym == SDLK_KP_ENTER) {
+                        inline_commit(&app);
+                    } else if (sym == SDLK_BACKSPACE) {
+                        inline_backspace(&app);
+                    } else if (sym == SDLK_DELETE) {
+                        inline_delete(&app);
+                    } else if (sym == SDLK_LEFT) {
+                        if (app.inline_sel_all) {
+                            app.inline_sel_all = false;
+                            app.inline_cursor = 0;
+                        } else if (app.inline_cursor > 0) {
+                            app.inline_cursor--;
+                        }
+                        app.blink_reset_ms = now_ms;
+                    } else if (sym == SDLK_RIGHT) {
+                        int len = (int)strlen(app.inline_buf);
+                        if (app.inline_sel_all) {
+                            app.inline_sel_all = false;
+                            app.inline_cursor = len;
+                        } else if (app.inline_cursor < len) {
+                            app.inline_cursor++;
+                        }
+                        app.blink_reset_ms = now_ms;
+                    } else if (sym == SDLK_HOME) {
+                        app.inline_sel_all = false;
+                        app.inline_cursor = 0;
+                        app.blink_reset_ms = now_ms;
+                    } else if (sym == SDLK_END) {
+                        app.inline_sel_all = false;
+                        app.inline_cursor = (int)strlen(app.inline_buf);
+                        app.blink_reset_ms = now_ms;
+                    } else if (accel && sym == SDLK_a) {
+                        app.inline_sel_all = (app.inline_buf[0] != '\0');
+                        app.inline_cursor = (int)strlen(app.inline_buf);
+                        app.blink_reset_ms = now_ms;
+                    } else if (accel && (sym == SDLK_c || sym == SDLK_x)) {
+                        if (app.inline_buf[0]) {
+                            SDL_SetClipboardText(app.inline_buf);
+                            if (sym == SDLK_x && app.inline_sel_all) {
+                                app.inline_buf[0] = '\0';
+                                app.inline_cursor = 0;
+                                app.inline_sel_all = false;
+                            }
+                        }
+                    } else if (accel && sym == SDLK_v) {
+                        char *clip = SDL_GetClipboardText();
+                        if (clip && *clip) inline_insert_text(&app, clip);
+                        if (clip) SDL_free(clip);
                     }
                     continue;
                 }
@@ -1692,7 +2278,7 @@ int cm_run_sdl_editor(const char *start_path) {
                 if (accel && sym == SDLK_s) { cm_ed_save_active(&app.ed); continue; }
                 if (accel && sym == SDLK_b) { app.ed.show_explorer = !app.ed.show_explorer; continue; }
                 if (accel && sym == SDLK_p) { app.ed.show_preview = !app.ed.show_preview; continue; }
-                if (accel && sym == SDLK_n) { cm_ed_begin_new_file(&app.ed); continue; }
+                if (accel && sym == SDLK_n) { begin_inline_new(&app, INLINE_NEW_FILE); continue; }
                 if (accel && sym == SDLK_1) {
                     app.ed.center_view = VIEW_CODE;
                     app.ed.focus = FOCUS_EDITOR;
@@ -1770,17 +2356,35 @@ int cm_run_sdl_editor(const char *start_path) {
                 } else if (app.ed.focus == FOCUS_EXPLORER) {
                     if (sym == SDLK_UP && app.ed.tree_sel > 0) app.ed.tree_sel--;
                     else if (sym == SDLK_DOWN && app.ed.tree_sel + 1 < app.ed.tree.count) app.ed.tree_sel++;
-                    else if (sym == SDLK_RETURN) {
+                    else if (sym == SDLK_LEFT) {
+                        CMFileNode *n = cm_ftree_get(&app.ed.tree, app.ed.tree_sel);
+                        if (n && n->is_dir && n->is_expanded) {
+                            cm_ftree_toggle_expand(&app.ed.tree, n);
+                        }
+                    } else if (sym == SDLK_RIGHT) {
+                        CMFileNode *n = cm_ftree_get(&app.ed.tree, app.ed.tree_sel);
+                        if (n && n->is_dir && !n->is_expanded) {
+                            cm_ftree_toggle_expand(&app.ed.tree, n);
+                        }
+                    } else if (sym == SDLK_F2) {
+                        begin_inline_rename(&app, cm_ftree_get(&app.ed.tree, app.ed.tree_sel));
+                    } else if (sym == SDLK_RETURN) {
                         CMFileNode *n = cm_ftree_get(&app.ed.tree, app.ed.tree_sel);
                         if (n) {
                             if (n->is_dir) cm_ftree_toggle_expand(&app.ed.tree, n);
                             else {
                                 cm_ed_open_file(&app.ed, n->path);
                                 app.ed.center_view = VIEW_CODE;
+                                app.ed.focus = FOCUS_EDITOR;
                             }
                         }
                     } else if (sym == SDLK_DELETE) {
-                        cm_ed_begin_delete(&app.ed);
+                        CMFileNode *n = cm_ftree_get(&app.ed.tree, app.ed.tree_sel);
+                        if (n && n->depth > 0) {
+                            cm_strcopy(app.confirm_del_path, sizeof(app.confirm_del_path), n->path);
+                        }
+                    } else if (sym == SDLK_ESCAPE) {
+                        app.confirm_del_path[0] = '\0';
                     }
                 }
             }
@@ -1812,9 +2416,22 @@ int cm_run_sdl_editor(const char *start_path) {
         Clay_SetLayoutDimensions((Clay_Dimensions){ (float)win_w, (float)win_h });
         g_pending_action = NULL;
         Clay_SetPointerState((Clay_Vector2){ app.mouse_x, app.mouse_y }, app.mouse_down);
-        if (g_left_clicked && g_pending_action) {
-            dispatch_ui_action(&app, g_pending_action);
-            g_pending_action = NULL;
+        if (g_left_clicked) {
+            if (app.inline_skip_row_click && g_pending_action &&
+                (g_pending_action->kind == ACT_TREE_ROW ||
+                 g_pending_action->kind == ACT_ROW_DELETE ||
+                 g_pending_action->kind == ACT_ROW_DELETE_YES ||
+                 g_pending_action->kind == ACT_ROW_DELETE_NO)) {
+                g_pending_action = NULL;
+            }
+            app.inline_skip_row_click = false;
+
+            if (g_pending_action) {
+                dispatch_ui_action(&app, g_pending_action);
+                g_pending_action = NULL;
+            } else if (app.confirm_del_path[0]) {
+                app.confirm_del_path[0] = '\0';
+            }
             g_left_clicked = false;
         }
         Clay_UpdateScrollContainers(false, (Clay_Vector2){ wheel_x, wheel_y }, dt);

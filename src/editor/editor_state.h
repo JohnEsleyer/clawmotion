@@ -223,6 +223,12 @@ void cm_ed_move_end(CMEditorState *ed);
 void cm_ed_set_cursor(CMEditorState *ed, int row, int col, bool extend_sel);
 void cm_ed_ensure_visible(CMEditorState *ed, int view_rows, int view_cols);
 
+/* Direct file & folder operations (used by inline UI and modals) */
+bool cm_ed_create_file(CMEditorState *ed, const char *dir, const char *name);
+bool cm_ed_create_folder(CMEditorState *ed, const char *dir, const char *name);
+bool cm_ed_rename_item(CMEditorState *ed, const char *old_path, const char *new_name);
+bool cm_ed_delete_item(CMEditorState *ed, const char *path);
+
 /* File & Folder Manager modal actions */
 void cm_ed_begin_new_file(CMEditorState *ed);
 void cm_ed_begin_new_folder(CMEditorState *ed);
