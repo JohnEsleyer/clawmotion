@@ -183,6 +183,22 @@ const CMComp *cm_project_find_comp(const CMProject *proj, const char *name) {
     return NULL;
 }
 
+const CMComp *cm_project_find_comp_with_module(const CMProject *proj, const char *name,
+                                               const CMModule **out_mod) {
+    if (out_mod) *out_mod = NULL;
+    if (!proj || !name) return NULL;
+    for (size_t i = 0; i < proj->module_count; i++) {
+        const CMModule *m = proj->modules[i];
+        for (size_t j = 0; j < m->comp_count; j++) {
+            if (strcmp(m->comps[j].name, name) == 0) {
+                if (out_mod) *out_mod = m;
+                return &m->comps[j];
+            }
+        }
+    }
+    return NULL;
+}
+
 CMColor cm_project_resolve_color(const CMProject *proj, const CMExpr *expr,
                                  CMColor fallback) {
     if (!expr) return fallback;

@@ -27,27 +27,39 @@ ifneq ($(NO_SDL),1)
   SDL_CHECK := $(shell pkg-config --exists sdl2 2>/dev/null && echo pkg || (command -v sdl2-config >/dev/null 2>&1 && echo cfg || echo no))
   ifeq ($(SDL_CHECK),pkg)
     HAVE_SDL2 := 1
-    CFLAGS    += -DHAVE_SDL2 $(shell pkg-config --cflags sdl2)
+    CFLAGS    += -DHAVE_SDL2 -isystem third_party $(shell pkg-config --cflags sdl2)
     LDLIBS    += $(shell pkg-config --libs sdl2)
-    SRCS      += src/editor/editor_sdl.c
+    SRCS      += src/editor/font_render.c src/editor/clay_renderer_sdl.c src/editor/editor_sdl.c
   else ifeq ($(SDL_CHECK),cfg)
     HAVE_SDL2 := 1
-    CFLAGS    += -DHAVE_SDL2 $(shell sdl2-config --cflags)
+    CFLAGS    += -DHAVE_SDL2 -isystem third_party $(shell sdl2-config --cflags)
     LDLIBS    += $(shell sdl2-config --libs)
-    SRCS      += src/editor/editor_sdl.c
+    SRCS      += src/editor/font_render.c src/editor/clay_renderer_sdl.c src/editor/editor_sdl.c
   endif
 endif
 
 OBJS = $(patsubst src/%.c,build/%.o,$(SRCS))
 
-.PHONY: all clean install uninstall test info
+.PHONY: all clean install uninstall test info deps
 
 all: info $(TARGET)
+
+deps:
+	@mkdir -p third_party
+	@if [ ! -f third_party/clay.h ]; then \
+		echo "Downloading third_party/clay.h..."; \
+		curl -fsSL https://raw.githubusercontent.com/nicbarker/clay/main/clay.h -o third_party/clay.h; \
+	fi
+	@if [ ! -f third_party/stb_truetype.h ]; then \
+		echo "Downloading third_party/stb_truetype.h..."; \
+		curl -fsSL https://raw.githubusercontent.com/nothings/stb/master/stb_truetype.h -o third_party/stb_truetype.h; \
+	fi
+	@echo "Dependencies ready in third_party/"
 
 info:
 	@echo "=== ClawMotion Build ==="
 	@echo "  CC:        $(CC)"
-	@echo "  SDL2 GUI:  $(if $(filter 1,$(HAVE_SDL2)),enabled,disabled (TUI Studio backend))"
+	@echo "  SDL2 GUI:  $(if $(filter 1,$(HAVE_SDL2)),enabled (Clay.h + stb_truetype),disabled (TUI Studio backend))"
 	@echo "  PREFIX:    $(PREFIX)"
 
 $(TARGET): $(OBJS)

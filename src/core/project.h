@@ -22,6 +22,8 @@ void cm_project_free(CMProject *proj);
 
 const CMConstDecl *cm_project_find_const(const CMProject *proj, const char *name);
 const CMComp      *cm_project_find_comp(const CMProject *proj, const char *name);
+const CMComp      *cm_project_find_comp_with_module(const CMProject *proj, const char *name,
+                                                    const CMModule **out_mod);
 CMColor            cm_project_resolve_color(const CMProject *proj, const CMExpr *expr,
                                             CMColor fallback);
 bool cm_project_init_scaffold(const char *dir);
