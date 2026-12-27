@@ -648,11 +648,12 @@ typedef struct {
     int            index;
 } CMUIAction;
 
-#define MAX_ACTIONS 256
+#define MAX_ACTIONS 4096
 static CMUIAction g_actions[MAX_ACTIONS];
 static int g_action_count = 0;
 static CMStudioApp *g_app = NULL;
 static bool g_left_clicked = false;
+static const CMUIAction *g_pending_action = NULL;
 
 static CMUIAction *reg_act(CMUIActionKind k, int idx) {
     if (g_action_count >= MAX_ACTIONS) return NULL;
@@ -664,11 +665,15 @@ static CMUIAction *reg_act(CMUIActionKind k, int idx) {
 
 static void on_ui_hover(Clay_ElementId elementId, Clay_PointerData pointerData, void *userData) {
     (void)elementId;
+    (void)pointerData;
     if (!g_left_clicked || !g_app || !userData) return;
-    if (pointerData.state != CLAY_POINTER_DATA_PRESSED_THIS_FRAME) return;
+    /* Clay traverses parent -> child in pre-order, so overwriting keeps the
+     * innermost hit element (e.g. TabClose wins over FileTab). */
+    g_pending_action = (const CMUIAction *)userData;
+}
 
-    CMUIAction *act = (CMUIAction *)userData;
-    CMEditorState *ed = &g_app->ed;
+static void dispatch_ui_action(CMStudioApp *app, const CMUIAction *act) {
+    CMEditorState *ed = &app->ed;
 
     switch (act->kind) {
         case ACT_NEW_FILE:        cm_ed_begin_new_file(ed); break;
@@ -735,7 +740,6 @@ static void on_ui_hover(Clay_ElementId elementId, Clay_PointerData pointerData, 
         default:
             break;
     }
-    g_left_clicked = false;
 }
 
 static void build_layout(CMStudioApp *app, int win_w, int win_h) {
@@ -1806,7 +1810,13 @@ int cm_run_sdl_editor(const char *start_path) {
 
         /* Feed Clay pointer/scroll state and build layout */
         Clay_SetLayoutDimensions((Clay_Dimensions){ (float)win_w, (float)win_h });
+        g_pending_action = NULL;
         Clay_SetPointerState((Clay_Vector2){ app.mouse_x, app.mouse_y }, app.mouse_down);
+        if (g_left_clicked && g_pending_action) {
+            dispatch_ui_action(&app, g_pending_action);
+            g_pending_action = NULL;
+            g_left_clicked = false;
+        }
         Clay_UpdateScrollContainers(false, (Clay_Vector2){ wheel_x, wheel_y }, dt);
 
         build_layout(&app, win_w, win_h);
