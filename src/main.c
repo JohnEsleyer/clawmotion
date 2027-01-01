@@ -38,8 +38,8 @@ static void print_usage(void) {
         "  -w <width>                        Output width (default: 640)\n"
         "  -h <height>                       Output height (default: 360)\n"
         "  -o <file.bmp|file.ppm>            Output file path (default: out.bmp)\n"
-        "  --seq <dir> --from <s> --to <s>   Render an image sequence\n"
-        "  --step <sec>                      Sequence step (default: 0.1)\n",
+        "  --seq <dir> --from <s> --to <s>   Render an image sequence (default fps step)\n"
+        "  --step <sec>                      Sequence step override\n",
         CM_VERSION
     );
 }
@@ -160,7 +160,7 @@ static int cmd_render(int argc, char **argv) {
     const char *dir     = ".";
     const char *out     = "out.bmp";
     const char *seq_dir = NULL;
-    double t_sec = 1.9, seq_from = 0.0, seq_to = -1.0, seq_step = 0.1;
+    double t_sec = 1.9, seq_from = 0.0, seq_to = -1.0, seq_step = 0.0;
     int frame_override = -1;
     int w = 640, h = 360;
 
@@ -193,9 +193,15 @@ static int cmd_render(int argc, char **argv) {
     if (seq_dir) {
         cm_mkdir_p(seq_dir);
         if (seq_to < 0.0) seq_to = cm_project_duration(proj);
+        int fps = proj->output.fps > 0 ? proj->output.fps : 60;
+        if (seq_step <= 0.0) seq_step = 1.0 / (double)fps;
         if (seq_step <= 0.0) seq_step = 0.1;
+        double span = seq_to - seq_from;
+        if (span < 0.0) span = 0.0;
+        int total = (int)floor(span / seq_step + 1e-6) + 1;
         int idx = 0;
-        for (double t = seq_from; t <= seq_to + 1e-6; t += seq_step) {
+        for (int i = 0; i < total; i++) {
+            double t = seq_from + (double)i * seq_step;
             cm_eval_frame(proj, t, fb);
             char p[CM_MAX_PATH];
             snprintf(p, sizeof(p), "%s/frame_%04d.bmp", seq_dir, idx++);

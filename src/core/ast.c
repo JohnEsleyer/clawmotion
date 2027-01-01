@@ -27,8 +27,16 @@ void cm_expr_free(CMExpr *e) {
 static void prop_free(CMProp *p) {
     free(p->key);
     cm_expr_free(p->from);
-    free(p->easing);
-    cm_expr_free(p->to);
+    if (p->keys) {
+        for (size_t i = 0; i < p->key_count; i++) {
+            free(p->keys[i].easing);
+            cm_expr_free(p->keys[i].to);
+        }
+        free(p->keys);
+    } else {
+        free(p->easing);
+        cm_expr_free(p->to);
+    }
 }
 
 static void layer_free(CMLayer *l) {
@@ -172,7 +180,14 @@ void cm_module_dump_ast(const CMModule *m, StrBuf *out) {
                 const CMProp *p = &ly->props[pr];
                 sb_appendf(out, "      %s: ", p->key);
                 dump_expr(p->from, out);
-                if (p->animated) {
+                if (p->animated && p->key_count > 0) {
+                    for (size_t k = 0; k < p->key_count; k++) {
+                        sb_appendf(out, " -> %s(%.2fs) ",
+                                   p->keys[k].easing ? p->keys[k].easing : "linear",
+                                   p->keys[k].dur);
+                        dump_expr(p->keys[k].to, out);
+                    }
+                } else if (p->animated) {
                     sb_appendf(out, " -> %s(%.2fs) ", p->easing ? p->easing : "linear", p->dur);
                     dump_expr(p->to, out);
                 }

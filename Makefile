@@ -1,5 +1,6 @@
 CC      ?= cc
 CFLAGS  ?= -std=c11 -O2 -Wall -Wextra -Wpedantic -D_POSIX_C_SOURCE=200809L
+CFLAGS  += -isystem third_party
 LDFLAGS ?=
 LDLIBS  ?= -lm
 
@@ -13,6 +14,7 @@ CORE_SRCS = \
 	src/core/parser.c \
 	src/core/project.c \
 	src/core/evaluator.c \
+	src/core/text_render.c \
 	src/core/image_out.c \
 	src/core/fs_tree.c
 

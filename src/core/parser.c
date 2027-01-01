@@ -352,20 +352,36 @@ static void parse_layer(CMParser *p, CMComp *comp) {
 
             if (match(p, TOK_ARROW)) {
                 prop.animated = true;
-                if (is_ident_or_kw(p->cur.kind) && p->next.kind == TOK_LPAREN) {
-                    prop.easing = cm_strndup(p->cur.start, p->cur.len);
-                    advance(p);
-                    advance(p);
-                    if (check(p, TOK_TIME) || check(p, TOK_NUMBER)) {
-                        prop.dur = p->cur.num;
+                while (true) {
+                    char *easing = NULL;
+                    double dur = 0.5;
+                    if (is_ident_or_kw(p->cur.kind) && p->next.kind == TOK_LPAREN) {
+                        easing = cm_strndup(p->cur.start, p->cur.len);
                         advance(p);
+                        advance(p);
+                        if (check(p, TOK_TIME) || check(p, TOK_NUMBER)) {
+                            dur = p->cur.num;
+                            advance(p);
+                        }
+                        expect(p, TOK_RPAREN, "')'");
+                    } else {
+                        easing = cm_strdup("linear");
+                        dur    = 0.5;
                     }
-                    expect(p, TOK_RPAREN, "')'");
-                } else {
-                    prop.easing = cm_strdup("linear");
-                    prop.dur    = 0.5;
+                    CMExpr *to = parse_expr(p);
+                    prop.keys = (CMKey *)realloc(prop.keys,
+                                    (prop.key_count + 1) * sizeof(CMKey));
+                    prop.keys[prop.key_count].easing = easing;
+                    prop.keys[prop.key_count].dur    = dur;
+                    prop.keys[prop.key_count].to     = to;
+                    prop.key_count++;
+                    if (!match(p, TOK_ARROW)) break;
                 }
-                prop.to = parse_expr(p);
+                if (prop.key_count > 0) {
+                    prop.easing = prop.keys[0].easing;
+                    prop.dur    = prop.keys[0].dur;
+                    prop.to     = prop.keys[0].to;
+                }
             }
             match(p, TOK_COMMA);
             match(p, TOK_SEMI);

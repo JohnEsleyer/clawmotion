@@ -38,12 +38,20 @@ struct CMExpr {
 };
 
 typedef struct {
+    char   *easing;     /* ease_out, cubic, linear, ease_in, ease_in_out */
+    double  dur;        /* seconds */
+    CMExpr *to;
+} CMKey;
+
+typedef struct {
     char   *key;
     CMExpr *from;
     bool    animated;
     char   *easing;     /* ease_out, cubic, linear, ease_in, ease_in_out */
     double  dur;        /* seconds */
     CMExpr *to;
+    CMKey  *keys;       /* multi-keyframe segments (animated props only) */
+    size_t  key_count;
     int     line, col;
 } CMProp;
 

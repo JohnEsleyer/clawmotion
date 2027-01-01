@@ -1,6 +1,7 @@
 #ifdef HAVE_SDL2
 
-#define STB_TRUETYPE_IMPLEMENTATION
+#include <stddef.h>
+#include <stdint.h>
 #include "stb_truetype.h"
 
 #include "editor/font_render.h"

@@ -1,9 +1,14 @@
 #include "core/evaluator.h"
+#include "core/text_render.h"
 #include "editor/font8x8.h"
 
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
+
+#ifndef M_PI
+#define M_PI 3.14159265358979323846
+#endif
 
 CMFramebuffer *cm_fb_create(int w, int h) {
     if (w < 1) w = 1;
@@ -138,41 +143,6 @@ void cm_fb_draw_text_centered(CMFramebuffer *fb, int cx, int cy, const char *tex
     cm_fb_draw_text(fb, cx - tw / 2, cy - th / 2, text, c, scale, alpha);
 }
 
-static void draw_text_scaled_f(CMFramebuffer *fb, double cx, double cy, const char *text,
-                               CMColor c, double px_size, double alpha) {
-    if (!text || !*text || px_size < 1.0) return;
-    int len = (int)strlen(text);
-    double cell = px_size / 8.0;
-    double tw = (double)len * 8.0 * cell;
-    double th = 8.0 * cell;
-    int x0 = (int)floor(cx - tw * 0.5);
-    int y0 = (int)floor(cy - th * 0.5);
-    int x1 = (int)ceil(cx + tw * 0.5);
-    int y1 = (int)ceil(cy + th * 0.5);
-    if (x0 < 0) x0 = 0;
-    if (y0 < 0) y0 = 0;
-    if (x1 > fb->w) x1 = fb->w;
-    if (y1 > fb->h) y1 = fb->h;
-
-    for (int py = y0; py < y1; py++) {
-        double fy = ((double)py + 0.5 - (cy - th * 0.5)) / cell;
-        int row = (int)floor(fy);
-        if (row < 0 || row >= 8) continue;
-        for (int px = x0; px < x1; px++) {
-            double fx = ((double)px + 0.5 - (cx - tw * 0.5)) / cell;
-            int gi = (int)floor(fx / 8.0);
-            if (gi < 0 || gi >= len) continue;
-            int col = (int)floor(fx - (double)gi * 8.0);
-            if (col < 0 || col >= 8) continue;
-            unsigned char ch = (unsigned char)text[gi];
-            if (ch < 32 || ch > 126) ch = '?';
-            if (CM_FONT8X8[ch - 32][row] & (0x80 >> col)) {
-                cm_fb_blend_pixel(fb, px, py, c, alpha);
-            }
-        }
-    }
-}
-
 double cm_ease_eval(const char *name, double t) {
     if (t <= 0.0) return 0.0;
     if (t >= 1.0) return 1.0;
@@ -252,6 +222,265 @@ static void eval_vec2(const CMProject *proj, const CMExpr *e,
     }
 }
 
+static inline CMColor lerp_color(CMColor a, CMColor b, double t) {
+    if (t < 0.0) t = 0.0;
+    if (t > 1.0) t = 1.0;
+    return cm_rgba((uint8_t)(a.r + (b.r - a.r) * t),
+                   (uint8_t)(a.g + (b.g - a.g) * t),
+                   (uint8_t)(a.b + (b.b - a.b) * t),
+                   (uint8_t)(a.a + (b.a - a.a) * t));
+}
+
+static int resolve_font_style(const CMProject *proj, const CMExpr *font_expr,
+                              const CMBinding *binds, size_t bind_count) {
+    const CMExpr *r = resolve_expr(proj, font_expr, binds, bind_count);
+    if (!r || r->kind != EXPR_CALL || !r->str || strcmp(r->str, "font") != 0) {
+        return CM_TEXT_REGULAR;
+    }
+    const char *name = NULL;
+    double weight = -1.0;
+    for (size_t i = 0; i < r->arg_count; i++) {
+        CMCallArg *a = &r->args[i];
+        if (a->name && strcmp(a->name, "weight") == 0) {
+            weight = eval_scalar(proj, a->value, binds, bind_count, 400.0);
+        } else if (!a->name && !name) {
+            const CMExpr *v = resolve_expr(proj, a->value, binds, bind_count);
+            if (v && v->kind == EXPR_STRING) name = v->str;
+        }
+    }
+    if (name && (strstr(name, "Mono") || strstr(name, "mono") ||
+                 strstr(name, "Code") || strstr(name, "code"))) {
+        return CM_TEXT_MONO;
+    }
+    if (weight < 0.0) {
+        weight = (name && (strstr(name, "Bold") || strstr(name, "bold"))) ? 700.0 : 400.0;
+    }
+    return weight >= 600.0 ? CM_TEXT_BOLD : CM_TEXT_REGULAR;
+}
+
+static double eval_scalar_anim(const CMProject *proj, const CMProp *pr, double t,
+                               const CMBinding *binds, size_t bind_count,
+                               double fallback) {
+    double a = eval_scalar(proj, pr->from, binds, bind_count, fallback);
+    if (!pr->animated) return a;
+    if (pr->key_count > 0) {
+        double cur = a;
+        double local = t;
+        for (size_t i = 0; i < pr->key_count; i++) {
+            const CMKey *k = &pr->keys[i];
+            double dur = k->dur > 0.0001 ? k->dur : 0.5;
+            double next = eval_scalar(proj, k->to, binds, bind_count, cur);
+            if (local <= dur) {
+                double e = cm_ease_eval(k->easing, local / dur);
+                return cur + (next - cur) * e;
+            }
+            local -= dur;
+            cur = next;
+        }
+        return cur;
+    }
+    double b = pr->to ? eval_scalar(proj, pr->to, binds, bind_count, a) : a;
+    double dur = pr->dur > 0.0001 ? pr->dur : 0.5;
+    double e = cm_ease_eval(pr->easing, t / dur);
+    return a + (b - a) * e;
+}
+
+static void eval_vec2_anim(const CMProject *proj, const CMProp *pr, double t,
+                           const CMBinding *binds, size_t bind_count,
+                           double *ox, double *oy) {
+    double ax = 0.0, ay = 0.0;
+    eval_vec2(proj, pr->from, binds, bind_count, &ax, &ay);
+    if (!pr->animated) {
+        *ox = ax;
+        *oy = ay;
+        return;
+    }
+    if (pr->key_count > 0) {
+        double cur_x = ax, cur_y = ay;
+        double local = t;
+        for (size_t i = 0; i < pr->key_count; i++) {
+            const CMKey *k = &pr->keys[i];
+            double dur = k->dur > 0.0001 ? k->dur : 0.5;
+            double nx = cur_x, ny = cur_y;
+            eval_vec2(proj, k->to, binds, bind_count, &nx, &ny);
+            if (local <= dur) {
+                double e = cm_ease_eval(k->easing, local / dur);
+                *ox = cur_x + (nx - cur_x) * e;
+                *oy = cur_y + (ny - cur_y) * e;
+                return;
+            }
+            local -= dur;
+            cur_x = nx;
+            cur_y = ny;
+        }
+        *ox = cur_x;
+        *oy = cur_y;
+        return;
+    }
+    double bx = ax, by = ay;
+    if (pr->to) eval_vec2(proj, pr->to, binds, bind_count, &bx, &by);
+    double dur = pr->dur > 0.0001 ? pr->dur : 0.5;
+    double e = cm_ease_eval(pr->easing, t / dur);
+    *ox = ax + (bx - ax) * e;
+    *oy = ay + (by - ay) * e;
+}
+
+static void fill_background_gradient(CMFramebuffer *fb, CMColor c0, CMColor c1,
+                                     double angle_deg) {
+    double a = angle_deg * (M_PI / 180.0);
+    double dir_x = cos(a), dir_y = sin(a);
+    double hw = (double)fb->w * 0.5;
+    double hh = (double)fb->h * 0.5;
+    double extent = fabs(hw * dir_x) + fabs(hh * dir_y);
+    if (extent < 1e-6) extent = 1.0;
+    for (int y = 0; y < fb->h; y++) {
+        double dy = (double)y + 0.5 - hh;
+        for (int x = 0; x < fb->w; x++) {
+            double dx = (double)x + 0.5 - hw;
+            double t = 0.5 + (dx * dir_x + dy * dir_y) / (2.0 * extent);
+            CMColor c = lerp_color(c0, c1, t);
+            cm_fb_blend_pixel(fb, x, y, c, 1.0);
+        }
+    }
+}
+
+typedef enum {
+    SHAPE_RECT = 0,
+    SHAPE_CIRCLE,
+    SHAPE_RING,
+    SHAPE_BURST
+} CMShapeKind;
+
+static void draw_shape_sdf(CMFramebuffer *fb, CMShapeKind kind,
+                           double cx, double cy,
+                           double scale_x, double scale_y, double rotation_deg,
+                           double p1, double p2, double p3,
+                           CMColor c0, CMColor c1, bool gradient, bool radial,
+                           double grad_angle_deg, double alpha,
+                           bool has_glow, CMColor glow_color, double glow_size) {
+    if (alpha <= 0.0005) return;
+    if (fabs(scale_x) < 1e-4 || fabs(scale_y) < 1e-4) return;
+
+    double hx = 0.0, hy = 0.0;
+    if (kind == SHAPE_RECT) {
+        hx = p1 * 0.5;
+        hy = p2 * 0.5;
+    } else if (kind == SHAPE_CIRCLE) {
+        hx = hy = p1;
+    } else if (kind == SHAPE_RING) {
+        hx = hy = p1 + p2 * 0.5;
+    } else { /* SHAPE_BURST */
+        hx = hy = p1;
+    }
+    if (hx <= 0.0 || hy <= 0.0) return;
+
+    double rot = rotation_deg * (M_PI / 180.0);
+    double ca = cos(rot), sa = sin(rot);
+    double ex = fabs(ca) * hx * fabs(scale_x) + fabs(sa) * hy * fabs(scale_y);
+    double ey = fabs(sa) * hx * fabs(scale_x) + fabs(ca) * hy * fabs(scale_y);
+    double pad = has_glow ? glow_size * 2.5 + 2.0 : 2.0;
+    int bx0 = (int)floor(cx - ex - pad);
+    int bx1 = (int)ceil(cx + ex + pad);
+    int by0 = (int)floor(cy - ey - pad);
+    int by1 = (int)ceil(cy + ey + pad);
+    if (bx0 < 0) bx0 = 0;
+    if (by0 < 0) by0 = 0;
+    if (bx1 > fb->w) bx1 = fb->w;
+    if (by1 > fb->h) by1 = fb->h;
+
+    double avg_scale = (fabs(scale_x) + fabs(scale_y)) * 0.5;
+    double ga = grad_angle_deg * (M_PI / 180.0);
+    double gdx = cos(ga), gdy = sin(ga);
+    double grad_extent = 1.0;
+    if (kind == SHAPE_RECT) {
+        grad_extent = hx * fabs(gdx) + hy * fabs(gdy);
+    } else {
+        grad_extent = hx;
+    }
+    if (grad_extent < 1e-6) grad_extent = 1.0;
+    double glow_sigma = glow_size > 0.5 ? glow_size * 0.45 : 1.0;
+
+    for (int py = by0; py < by1; py++) {
+        double dy = (double)py + 0.5 - cy;
+        for (int px = bx0; px < bx1; px++) {
+            double dx = (double)px + 0.5 - cx;
+            double lx = dx * ca + dy * sa;
+            double ly = -dx * sa + dy * ca;
+            double u = lx / scale_x;
+            double v = ly / scale_y;
+            double sdf = 0.0;
+            if (kind == SHAPE_RECT) {
+                double r = p3;
+                double max_r = hx < hy ? hx : hy;
+                if (r > max_r) r = max_r;
+                if (r < 0.0) r = 0.0;
+                double qx = fabs(u) - (hx - r);
+                double qy = fabs(v) - (hy - r);
+                double ox = qx > 0.0 ? qx : 0.0;
+                double oy = qy > 0.0 ? qy : 0.0;
+                double inside = qx > qy ? qx : qy;
+                if (inside > 0.0) inside = 0.0;
+                sdf = sqrt(ox * ox + oy * oy) + inside - r;
+            } else if (kind == SHAPE_CIRCLE) {
+                sdf = sqrt(u * u + v * v) - p1;
+            } else if (kind == SHAPE_RING) {
+                sdf = fabs(sqrt(u * u + v * v) - p1) - p2 * 0.5;
+            } else {
+                double radius = p1;
+                double rays = p2;
+                if (rays < 1.0) rays = 1.0;
+                double width = p3;
+                double len = sqrt(u * u + v * v);
+                double a = len > 1e-6 ? atan2(v, u) : 0.0;
+                double sector = 2.0 * M_PI / rays;
+                double fold = a - sector * round(a / sector);
+                double rx = len * cos(fold);
+                double ry = len * sin(fold);
+                double qx = -rx;
+                double qx2 = rx - radius;
+                if (qx2 > qx) qx = qx2;
+                double qy = fabs(ry) - width * 0.5;
+                double ox = qx > 0.0 ? qx : 0.0;
+                double oy = qy > 0.0 ? qy : 0.0;
+                double inside = qx > qy ? qx : qy;
+                if (inside > 0.0) inside = 0.0;
+                sdf = sqrt(ox * ox + oy * oy) + inside;
+            }
+            double dist = sdf * avg_scale;
+            double cov = 0.5 - dist;
+            if (cov < 0.0) cov = 0.0;
+            if (cov > 1.0) cov = 1.0;
+
+            if (has_glow && glow_size > 0.5 && cov < 0.999) {
+                double d_out = dist > 0.0 ? dist : 0.0;
+                double g = exp(-d_out / glow_sigma);
+                double ga_alpha = g * 0.9 * alpha;
+                if (ga_alpha > 0.002) {
+                    cm_fb_blend_pixel(fb, px, py, glow_color, ga_alpha);
+                }
+            }
+            if (cov <= 0.002) continue;
+            CMColor c = c0;
+            if (gradient) {
+                double t;
+                if (radial) {
+                    if (kind == SHAPE_RECT) {
+                        double nx = u / hx;
+                        double ny = v / hy;
+                        t = sqrt(nx * nx + ny * ny);
+                    } else {
+                        t = sqrt(u * u + v * v) / hx;
+                    }
+                } else {
+                    t = 0.5 + (u * gdx + v * gdy) / (2.0 * grad_extent);
+                }
+                c = lerp_color(c0, c1, t);
+            }
+            cm_fb_blend_pixel(fb, px, py, c, cov * alpha);
+        }
+    }
+}
+
 static void render_comp(const CMProject *proj, const CMComp *comp,
                         double local_t, double global_alpha,
                         CMExpr **call_args, size_t call_arg_count,
@@ -280,69 +509,63 @@ static void render_comp(const CMProject *proj, const CMComp *comp,
         double scale_x = 1.0;
         double scale_y = 1.0;
         double size_px = 64.0;
+        double rotation = 0.0;
+        double corner_radius = 0.0;
+        double grad_angle = 0.0;
+        double glow_size = 24.0;
+        bool has_glow = false;
+        CMColor glow_color = cm_rgba(168, 85, 247, 255);
+        int font_style = CM_TEXT_REGULAR;
         CMColor color  = cm_rgba(245, 245, 247, 255);
         CMColor grad_a = cm_rgba(239, 68, 68, 255);
         CMColor grad_b = cm_rgba(168, 85, 247, 255);
         bool is_grad   = false;
+        bool is_radial = false;
 
         for (size_t p = 0; p < ly->prop_count; p++) {
             const CMProp *pr = &ly->props[p];
-            double ease_p = 1.0;
-            if (pr->animated) {
-                double dur = pr->dur > 0.0001 ? pr->dur : 0.5;
-                ease_p = cm_ease_eval(pr->easing, local_t / dur);
-            }
-
             if (strcmp(pr->key, "pos") == 0) {
-                double ax = 0.0, ay = 0.0, bx = 0.0, by = 0.0;
-                eval_vec2(proj, pr->from, binds, bind_count, &ax, &ay);
-                if (pr->animated && pr->to) {
-                    eval_vec2(proj, pr->to, binds, bind_count, &bx, &by);
-                    pos_x = ax + (bx - ax) * ease_p;
-                    pos_y = ay + (by - ay) * ease_p;
-                } else {
-                    pos_x = ax;
-                    pos_y = ay;
-                }
+                eval_vec2_anim(proj, pr, local_t, binds, bind_count, &pos_x, &pos_y);
             } else if (strcmp(pr->key, "opacity") == 0) {
-                double a = eval_scalar(proj, pr->from, binds, bind_count, 1.0);
-                if (pr->animated && pr->to) {
-                    double b = eval_scalar(proj, pr->to, binds, bind_count, 1.0);
-                    opacity = a + (b - a) * ease_p;
-                } else {
-                    opacity = a;
-                }
+                opacity = eval_scalar_anim(proj, pr, local_t, binds, bind_count, 1.0);
             } else if (strcmp(pr->key, "scale_x") == 0) {
-                double a = eval_scalar(proj, pr->from, binds, bind_count, 1.0);
-                if (pr->animated && pr->to) {
-                    double b = eval_scalar(proj, pr->to, binds, bind_count, 1.0);
-                    scale_x = a + (b - a) * ease_p;
-                } else {
-                    scale_x = a;
-                }
+                scale_x = eval_scalar_anim(proj, pr, local_t, binds, bind_count, 1.0);
             } else if (strcmp(pr->key, "scale_y") == 0) {
-                double a = eval_scalar(proj, pr->from, binds, bind_count, 1.0);
-                if (pr->animated && pr->to) {
-                    double b = eval_scalar(proj, pr->to, binds, bind_count, 1.0);
-                    scale_y = a + (b - a) * ease_p;
-                } else {
-                    scale_y = a;
-                }
+                scale_y = eval_scalar_anim(proj, pr, local_t, binds, bind_count, 1.0);
+            } else if (strcmp(pr->key, "rotation") == 0) {
+                rotation = eval_scalar_anim(proj, pr, local_t, binds, bind_count, 0.0);
+            } else if (strcmp(pr->key, "radius") == 0) {
+                corner_radius = eval_scalar_anim(proj, pr, local_t, binds, bind_count, 0.0);
+            } else if (strcmp(pr->key, "glow_size") == 0) {
+                glow_size = eval_scalar_anim(proj, pr, local_t, binds, bind_count, 24.0);
+            } else if (strcmp(pr->key, "glow") == 0) {
+                glow_color = eval_color(proj, pr->from, binds, bind_count, glow_color);
+                has_glow = true;
+            } else if (strcmp(pr->key, "font") == 0) {
+                font_style = resolve_font_style(proj, pr->from, binds, bind_count);
             } else if (strcmp(pr->key, "size") == 0) {
-                size_px = eval_scalar(proj, pr->from, binds, bind_count, 64.0);
+                size_px = eval_scalar_anim(proj, pr, local_t, binds, bind_count, 64.0);
             } else if (strcmp(pr->key, "color") == 0) {
                 color = eval_color(proj, pr->from, binds, bind_count, color);
             } else if (strcmp(pr->key, "fill") == 0) {
                 const CMExpr *r = resolve_expr(proj, pr->from, binds, bind_count);
                 if (r && r->kind == EXPR_CALL && r->str &&
-                    strcmp(r->str, "linear") == 0 && r->arg_count >= 2) {
+                    (strcmp(r->str, "linear") == 0 || strcmp(r->str, "radial") == 0) &&
+                    r->arg_count >= 2) {
                     is_grad = true;
+                    is_radial = (strcmp(r->str, "radial") == 0);
                     grad_a = eval_color(proj, r->args[0].value, binds, bind_count, grad_a);
                     grad_b = eval_color(proj, r->args[1].value, binds, bind_count, grad_b);
+                    if (!is_radial && r->arg_count >= 3) {
+                        grad_angle = eval_scalar(proj, r->args[2].value, binds, bind_count, 0.0);
+                    } else {
+                        grad_angle = 0.0;
+                    }
                 } else {
                     color = eval_color(proj, pr->from, binds, bind_count, color);
                     grad_a = grad_b = color;
                     is_grad = true;
+                    is_radial = false;
                 }
             }
         }
@@ -352,6 +575,9 @@ static void render_comp(const CMProject *proj, const CMComp *comp,
 
         double cx = (double)fb->w * 0.5 + pos_x * scale;
         double cy = (double)fb->h * 0.5 + pos_y * scale;
+        CMColor fill_a = is_grad ? grad_a : color;
+        CMColor fill_b = is_grad ? grad_b : color;
+        double glow_px = glow_size * scale;
 
         if (strcmp(ly->kind, "Text") == 0) {
             const char *txt = "";
@@ -359,30 +585,48 @@ static void render_comp(const CMProject *proj, const CMComp *comp,
                 const CMExpr *r = resolve_expr(proj, ly->args[0], binds, bind_count);
                 if (r && r->kind == EXPR_STRING && r->str) txt = r->str;
             }
-            /* Scale typography cleanly so it's readable at both TUI & HD sizes */
             double draw_px = size_px * scale * 1.15;
             if (draw_px < 7.0) draw_px = 7.0;
-            draw_text_scaled_f(fb, cx, cy, txt, color, draw_px, eff_alpha);
+            CMTextDrawOpts opts;
+            memset(&opts, 0, sizeof(opts));
+            opts.style        = (CMTextStyle)font_style;
+            opts.gradient     = is_grad;
+            opts.color0       = fill_a;
+            opts.color1       = fill_b;
+            opts.alpha        = eff_alpha;
+            opts.rotation_deg = rotation;
+            opts.has_glow     = has_glow;
+            opts.glow_color   = glow_color;
+            opts.glow_size    = glow_px;
+            cm_text_draw(fb, cx, cy, txt, draw_px, &opts);
         } else if (strcmp(ly->kind, "Rect") == 0) {
             double rw = ly->arg_count > 0 ? eval_scalar(proj, ly->args[0], binds, bind_count, 100.0) : 100.0;
             double rh = ly->arg_count > 1 ? eval_scalar(proj, ly->args[1], binds, bind_count, 20.0) : 20.0;
-            double pw = rw * scale * scale_x;
-            double ph = rh * scale * scale_y;
-            if (ph < 1.5 && ph > 0.0) ph = 1.5;
-            int rx = (int)floor(cx - pw * 0.5);
-            int ry = (int)floor(cy - ph * 0.5);
-            int iw = (int)ceil(pw);
-            int ih = (int)ceil(ph);
-            if (is_grad) {
-                cm_fb_fill_rect_grad(fb, rx, ry, iw, ih, grad_a, grad_b, eff_alpha);
-            } else {
-                cm_fb_fill_rect_grad(fb, rx, ry, iw, ih, color, color, eff_alpha);
-            }
+            draw_shape_sdf(fb, SHAPE_RECT, cx, cy, scale_x, scale_y, rotation,
+                           rw * scale, rh * scale, corner_radius * scale,
+                           fill_a, fill_b, is_grad, is_radial, grad_angle, eff_alpha,
+                           has_glow, glow_color, glow_px);
         } else if (strcmp(ly->kind, "Circle") == 0) {
             double rad = ly->arg_count > 0 ? eval_scalar(proj, ly->args[0], binds, bind_count, 50.0) : 50.0;
-            int pr = (int)round(rad * scale * scale_x);
-            cm_fb_fill_circle(fb, (int)round(cx), (int)round(cy), pr,
-                              is_grad ? grad_a : color, eff_alpha);
+            draw_shape_sdf(fb, SHAPE_CIRCLE, cx, cy, scale_x, scale_y, rotation,
+                           rad * scale, 0.0, 0.0,
+                           fill_a, fill_b, is_grad, is_radial, grad_angle, eff_alpha,
+                           has_glow, glow_color, glow_px);
+        } else if (strcmp(ly->kind, "Ring") == 0) {
+            double rad = ly->arg_count > 0 ? eval_scalar(proj, ly->args[0], binds, bind_count, 50.0) : 50.0;
+            double thick = ly->arg_count > 1 ? eval_scalar(proj, ly->args[1], binds, bind_count, 6.0) : 6.0;
+            draw_shape_sdf(fb, SHAPE_RING, cx, cy, scale_x, scale_y, rotation,
+                           rad * scale, thick * scale, 0.0,
+                           fill_a, fill_b, is_grad, is_radial, grad_angle, eff_alpha,
+                           has_glow, glow_color, glow_px);
+        } else if (strcmp(ly->kind, "Burst") == 0) {
+            double rad = ly->arg_count > 0 ? eval_scalar(proj, ly->args[0], binds, bind_count, 120.0) : 120.0;
+            double rays = ly->arg_count > 1 ? eval_scalar(proj, ly->args[1], binds, bind_count, 12.0) : 12.0;
+            double width = ly->arg_count > 2 ? eval_scalar(proj, ly->args[2], binds, bind_count, 6.0) : 6.0;
+            draw_shape_sdf(fb, SHAPE_BURST, cx, cy, scale_x, scale_y, rotation,
+                           rad * scale, rays, width * scale,
+                           fill_a, fill_b, is_grad, is_radial, grad_angle, eff_alpha,
+                           has_glow, glow_color, glow_px);
         }
     }
 
@@ -428,9 +672,22 @@ void cm_eval_frame(const CMProject *proj, double t_sec, CMFramebuffer *fb) {
     if (!fb) return;
     CMColor bg = cm_rgba(3, 0, 5, 255);
     if (proj && proj->main_comp && proj->main_comp->background) {
-        bg = cm_project_resolve_color(proj, proj->main_comp->background, bg);
+        const CMExpr *be = resolve_expr(proj, proj->main_comp->background, NULL, 0);
+        if (be && be->kind == EXPR_CALL && be->str &&
+            strcmp(be->str, "linear") == 0 && be->arg_count >= 2) {
+            CMColor c0 = eval_color(proj, be->args[0].value, NULL, 0, cm_rgba(3, 0, 5, 255));
+            CMColor c1 = eval_color(proj, be->args[1].value, NULL, 0, cm_rgba(12, 4, 32, 255));
+            double ang = be->arg_count >= 3
+                       ? eval_scalar(proj, be->args[2].value, NULL, 0, 90.0)
+                       : 90.0;
+            fill_background_gradient(fb, c0, c1, ang);
+        } else {
+            bg = cm_project_resolve_color(proj, proj->main_comp->background, bg);
+            cm_fb_clear(fb, bg);
+        }
+    } else {
+        cm_fb_clear(fb, bg);
     }
-    cm_fb_clear(fb, bg);
 
     /* Subtle purple ambient radial glow matching ClawMotion proposal aesthetic */
     double cx = (double)fb->w * 0.5;

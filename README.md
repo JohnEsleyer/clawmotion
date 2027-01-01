@@ -5,7 +5,7 @@ ClawMotion is a native C11 motion-graphics engine and editor built around a smal
 ## Features
 
 - **`.cm` language** — modules, imports, typed composition parameters, exportable constants and fonts, tracks/clips with transitions, layers with animated properties and easing.
-- **AST evaluator & software renderer** — renders frames directly to BMP/PPM without external graphics dependencies.
+- **AST evaluator & software renderer** — renders frames directly to BMP/PPM without external graphics dependencies: anti-aliased TrueType text (with 8x8 fallback), linear/radial gradients with alpha, rounded rects, rings, bursts, rotation, glow, and multi-keyframe property animations (`a -> ease(1s) b -> ease(0.5s) c`).
 - **Native SDL2 editor** — Clay.h immediate-mode UI, smooth anti-aliased TrueType text, SDF-baked vector icons, HiDPI support, file explorer with toolbar actions, multi-tab code editor, live debounced recompile, viewport preview, diagnostics, and a multi-line AST timeline.
 - **ANSI TUI editor** — full directory explorer, syntax-highlighted editor, timeline, diagnostics, and playback for headless/terminal-only environments.
 - **CLI tooling** — scaffold projects, validate syntax/imports, inspect module graphs and ASTs, render single frames or image sequences.
@@ -87,7 +87,7 @@ Render options:
 | `-h <height>` | Output height (default `360`) |
 | `-o <file.bmp\|file.ppm>` | Output file (default `out.bmp`) |
 | `--seq <dir> --from <s> --to <s>` | Render an image sequence |
-| `--step <sec>` | Sequence step (default `0.1`) |
+| `--step <sec>` | Sequence step override (default `1 / fps` from project output) |
 
 Example:
 
@@ -239,5 +239,5 @@ Runs version, project check/tree, and three demo frame renders to `/tmp`.
 
 ## Notes
 
-- The `.cm` parser supports `import`/`export`, `const`, `font`, `output`, `comp`, `duration`, `background`, `track`/`at .. ->`, `transition`, and `layer` blocks with property animations and easing.
+- The `.cm` parser supports `import`/`export`, `const`, `font`, `output`, `comp`, `duration`, `background` (solid or `linear(c0, c1, angle)`), `track`/`at .. ->`, `transition`, and `layer` blocks with property animations, multi-keyframe chains, and easing. Layer kinds include `Text`, `Rect` (with `radius`), `Circle`, `Ring`, and `Burst`; properties include `pos`, `opacity`, `scale_x`/`scale_y`, `rotation`, `size`, `color`, `fill` (`linear`/`radial`), `font`, `glow`, and `glow_size`.
 - The TUI and CLI build remains fully functional with `make NO_SDL=1`; `src/editor/editor_tui.c` is unchanged.
